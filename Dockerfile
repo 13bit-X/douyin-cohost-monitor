@@ -14,6 +14,9 @@ ENV NODE_ENV=production \
     PORT=8080
 
 WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /app/data && chown node:node /app/data
 
 COPY src ./src

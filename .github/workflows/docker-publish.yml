@@ -44,6 +44,7 @@ jobs:
         run: |
           container=$(docker run --detach --network none "$PUBLISH_IMAGE" node src/main.mjs --dry-run)
           trap 'docker rm -fv "$container" >/dev/null' EXIT
+          docker exec "$container" test -s /etc/ssl/certs/ca-certificates.crt
           for attempt in {1..20}; do
             if docker exec "$container" node -e "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; then
               exit 0
