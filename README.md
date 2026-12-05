@@ -46,12 +46,15 @@ docker build -t douyin-cohost-monitor:local .
 
 ### Docker Hub 镜像
 
-GitHub Actions 在每次推送到 `main` 时构建 Linux AMD64 镜像，确认容器的 `/healthz` 可用后，将 `latest` 和完整 Git 提交 SHA 两个标签推送到 Docker Hub。也可在 `main` 上手动运行 `Publish Docker image` 工作流。
+GitHub Actions 在每次推送到 `main` 时构建 Linux AMD64 镜像，确认容器的 `/healthz` 可用后，将 `latest` 推送到 Docker Hub。也可在 `main` 上手动运行 `Publish Docker image` 工作流。
+
+发布固定版本时，先更新并提交 `package.json` 和 `package-lock.json` 中的版本号，再给对应提交打上带 `v` 前缀的 Git 标签并推送。例如推送 `v0.1.0` 会发布 Docker 标签 `0.1.0`。
 
 首次配置时，在 GitHub Actions 仓库变量中设置 `DOCKERHUB_USERNAME`，并将具有镜像推送权限的 Docker Hub 令牌保存在仓库密钥 `DOCKERHUB_TOKEN` 中。拉取私有镜像前需登录 Docker Hub。
 
 ```bash
 docker pull y403321959/douyin-cohost-monitor:latest
+docker pull y403321959/douyin-cohost-monitor:0.1.0
 ```
 
 ## 本地开发

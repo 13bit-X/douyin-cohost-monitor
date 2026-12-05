@@ -14,7 +14,7 @@
 
 用 `npm run preview` 启动本机预览，采集公开直播间并模拟 ntfy 通知。预览数据库位于 `data/preview/`。
 
-`.github/workflows/docker-publish.yml` 在 `main` 上用 `docker build` 构建 Linux AMD64 镜像，通过容器内 `/healthz` 检查后用 `docker push` 发布到 Docker Hub。仓库变量和密钥见 `README.md`。
+`.github/workflows/docker-publish.yml` 在推送 `main` 或 `v主版本.次版本.修订号` Git 标签时用 `docker build` 构建 Linux AMD64 镜像，通过容器内 `/healthz` 检查后用 `docker push` 发布到 Docker Hub。`main` 发布 `latest`，Git 版本标签发布对应的数字版本。仓库变量和密钥见 `README.md`。
 
 本地服务和 Compose 可通过 .env 中的 DOYIN_COOKIE 配置默认抖音 Cookie。监控页的「Cookie 设置」可实时切换采集会话，设置保存在监控数据目录的 douyin-cookie.json，优先于环境变量。默认 `DOUYIN_TRANSPORT=auto`，有 Cookie 时直连，访客模式使用无头 Chromium。预览使用独立数据目录，测试使用合成 Cookie。
 
