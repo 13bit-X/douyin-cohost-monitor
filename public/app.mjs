@@ -1,8 +1,17 @@
 import { readAvatar } from './douyin-avatar.mjs';
+import { isRoomId, roomUrl } from './douyin-room.mjs';
 
 const roomFilter = document.querySelector('#room-filter');
 const limitFilter = document.querySelector('#limit-filter');
 const refreshButton = document.querySelector('#refresh');
+const addAnchorButton = document.querySelector('#add-anchor');
+const anchorDialog = document.querySelector('#anchor-dialog');
+const anchorForm = document.querySelector('#anchor-form');
+const anchorInput = document.querySelector('#anchor-input');
+const anchorSubmit = document.querySelector('#anchor-submit');
+const anchorCancel = document.querySelector('#anchor-cancel');
+const anchorFormError = document.querySelector('#anchor-form-error');
+const anchorAddResult = document.querySelector('#anchor-add-result');
 const monitoringSwitch = document.querySelector('#monitoring-switch');
 const monitoringError = document.querySelector('#monitoring-error');
 const status = document.querySelector('#status');
@@ -108,9 +117,9 @@ function personName(name, avatarUrl, { className, roomId, liveRoomId } = {}) {
     avatar.append(image);
   }
 
-  const validId = /^[1-9]\d{0,24}$/;
-  const url = validId.test(roomId ?? '') ? 'https://live.douyin.com/' + roomId
-    : validId.test(liveRoomId ?? '') ? 'https://webcast.amemv.com/douyin/webcast/reflow/' + liveRoomId : null;
+  const url = isRoomId(roomId) ? roomUrl(roomId)
+    : /^[1-9]\d{0,24}$/.test(liveRoomId ?? '')
+      ? 'https://webcast.amemv.com/douyin/webcast/reflow/' + liveRoomId : null;
   const label = element(url ? 'a' : 'span', 'person-text', name);
   if (url) {
     label.href = url;
@@ -404,7 +413,7 @@ async function toggleMonitoring(roomId) {
   monitoringErrors.delete(roomId);
   renderAnchors(anchorRooms);
   try {
-    const enabled = await saveMonitoring('./api/rooms/' + roomId + '/monitoring', room.enabled === false);
+    const enabled = await saveMonitoring('./api/rooms/' + encodeURIComponent(roomId) + '/monitoring', room.enabled === false);
     anchorRooms = anchorRooms.map(entry => entry.roomId === roomId
       ? { ...withoutLiveData(entry), enabled }
       : entry);
@@ -510,6 +519,55 @@ async function load({ queryChanged = false, automatic = false } = {}) {
 }
 
 refreshButton.addEventListener('click', () => { void load(); });
+addAnchorButton.addEventListener('click', () => {
+  anchorForm.reset();
+  anchorFormError.textContent = '';
+  anchorAddResult.textContent = '';
+  anchorDialog.showModal();
+});
+anchorCancel.addEventListener('click', () => anchorDialog.close());
+anchorDialog.addEventListener('cancel', event => {
+  if (anchorSubmit.disabled) event.preventDefault();
+});
+anchorForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (anchorSubmit.disabled) return;
+
+  const input = anchorInput.value.trim();
+  if (!input) {
+    anchorFormError.textContent = '请输入抖音号、主播主页或直播间链接。';
+    anchorInput.focus();
+    return;
+  }
+
+  anchorFormError.textContent = '';
+  anchorInput.readOnly = anchorCancel.disabled = anchorSubmit.disabled = true;
+  anchorSubmit.textContent = '正在添加…';
+  try {
+    const response = await fetch(new URL('./api/rooms', import.meta.url), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input }),
+      signal: AbortSignal.timeout(40_000),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      anchorFormError.textContent = result.error || '暂时无法添加主播，请重试。';
+      return;
+    }
+    const name = result.anchor || result.roomId;
+    anchorDialog.close();
+    anchorAddResult.textContent = result.duplicate ? name + '已在监控列表中。'
+      : result.pending ? '已添加 ' + name + '，等待抖音返回主播资料。' : '已添加 ' + name + '。';
+    void load();
+  } catch {
+    anchorFormError.textContent = '暂时无法添加主播，请重试。';
+  } finally {
+    anchorInput.readOnly = anchorCancel.disabled = anchorSubmit.disabled = false;
+    anchorSubmit.textContent = '添加';
+    if (anchorDialog.open) anchorInput.focus();
+  }
+});
 monitoringSwitch.addEventListener('click', () => { void toggleMasterMonitoring(); });
 anchorList.addEventListener('click', event => {
   const control = event.target.closest('button[data-anchor-control]');

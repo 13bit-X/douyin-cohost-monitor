@@ -1,9 +1,12 @@
 import { chromium } from 'playwright';
+import { readAvatar } from './douyin-avatar.mjs';
+import { isRoomId, roomUrl } from './douyin-room.mjs';
 import { decodeBattle, decodeFrame, decodeLinkMessage, decodeResponse } from './protocol.mjs';
 import { douyinId, parseDouyinJson, readHostRoster, readRoomDetails, timestampMs } from './douyin-snapshot.mjs';
 
 const DOUYIN_ORIGIN = 'https://live.douyin.com';
 const ROOM_DETAILS = '/webcast/room/web/enter/';
+const USER_PROFILE = '/aweme/v1/web/user/profile/other/';
 const HOST_ROSTER = '/webcast/linkmic/list/';
 const MESSAGE_FETCH = '/webcast/im/fetch/';
 const CHANNEL_HISTORY_MS = 10 * 60 * 1000;
@@ -12,6 +15,95 @@ const PENDING_MS = 60 * 1000;
 function firstParty(url) {
   return (url.protocol === 'https:' || url.protocol === 'wss:') &&
     (url.hostname === 'douyin.com' || url.hostname.endsWith('.douyin.com'));
+}
+
+async function resolveProfile(page, { profileUrl, secUid }) {
+  const profileResponse = page.waitForResponse(async response => {
+    const url = new URL(response.url());
+    if (!firstParty(url) || url.pathname !== USER_PROFILE || !response.ok()) return false;
+    try {
+      return parseDouyinJson(await response.text()).user?.sec_uid === secUid;
+    } catch {
+      return false;
+    }
+  }, { timeout: 8000 }).then(async response => {
+    const { user } = parseDouyinJson(await response.text());
+    return {
+      uid: user.uid, nickname: user.nickname, uniqueId: user.unique_id, shortId: user.short_id,
+      avatar: readAvatar(user.avatar_thumb, user.avatar_medium, user.avatar_larger),
+      liveStatus: user.live_status,
+    };
+  }).catch(() => null);
+  const response = await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 10_000 });
+  if (!response?.ok() || page.url() !== profileUrl) return null;
+  const rendered = await page.evaluate(secUid => {
+    // Read the profile rendered by Douyin when the page's profile request returns no JSON.
+    const prefix = 'self.__pace_f.push(';
+    for (const script of document.scripts) {
+      const source = script.textContent.trim();
+      if (!source.startsWith(prefix) || !source.endsWith(')') || !source.includes(secUid)) continue;
+      try {
+        const scriptData = JSON.parse(source.slice(prefix.length, -1))[1];
+        if (typeof scriptData !== 'string') continue;
+        for (const line of scriptData.split('\n')) {
+          if (!line.includes(secUid)) continue;
+          const row = JSON.parse(line.slice(line.indexOf(':') + 1));
+          const user = row?.[3]?.user?.user;
+          if (user?.secUid === secUid) {
+            const { uid, nickname, uniqueId, shortId, avatarUrl, liveStatus } = user;
+            return { uid, nickname, uniqueId, shortId, avatar: avatarUrl, liveStatus };
+          }
+        }
+      } catch {
+        // Other scripts or rows may contain unrelated data.
+      }
+    }
+    return null;
+  }, secUid);
+  const user = rendered ?? await profileResponse;
+  const roomId = [user?.uniqueId, user?.shortId].find(value => isRoomId(value) && value !== '0');
+  const ownerId = douyinId(user?.uid);
+  if (!roomId || !ownerId || !user.nickname?.trim()) return null;
+  return {
+    roomId, ownerId, anchor: user.nickname, avatarUrl: readAvatar(user.avatar),
+    broadcasting: user.liveStatus === 0 ? false : undefined,
+  };
+}
+
+async function resolveRoom(context, { roomId, profileUrl, secUid }) {
+  const page = await context.newPage();
+  try {
+    if (profileUrl) return await resolveProfile(page, { profileUrl, secUid });
+    const roomResponse = page.waitForResponse(async response => {
+      const url = new URL(response.url());
+      if (url.origin !== DOUYIN_ORIGIN || url.pathname !== ROOM_DETAILS ||
+          url.searchParams.get('web_rid') !== roomId || !response.ok()) return false;
+      try {
+        const room = readRoomDetails(parseDouyinJson(await response.text()));
+        return Boolean(room?.ownerId && room.name);
+      } catch {
+        return false;
+      }
+    }, { timeout: 7500 }).then(async response => {
+      const room = readRoomDetails(parseDouyinJson(await response.text()));
+      return { roomId, ownerId: room.ownerId, anchor: room.name, avatarUrl: room.avatarUrl, broadcasting: room.broadcasting };
+    }).catch(() => null);
+    const response = await page.goto(roomUrl(roomId), { waitUntil: 'domcontentloaded', timeout: 10_000 });
+    if (!response?.ok() || new URL(page.url()).origin !== DOUYIN_ORIGIN) return null;
+    if ((await page.title()).includes('验证码')) return { roomId, pending: true };
+    const data = await page.waitForSelector('script[data-anchor-info]', { state: 'attached', timeout: 5000 })
+      .then(node => node.getAttribute('data-anchor-info', { timeout: 1000 })).catch(() => null);
+    const host = data ? parseDouyinJson(data) : null;
+    if (!host) return await roomResponse;
+    const liveOwnerId = douyinId(host.id_str ?? host.id);
+    if (!liveOwnerId || !host.nickname?.trim()) return await roomResponse;
+    return {
+      roomId, ownerId: liveOwnerId, anchor: host.nickname,
+      avatarUrl: readAvatar(host.avatar),
+    };
+  } finally {
+    await page.close().catch(() => {});
+  }
 }
 
 function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isEnabled }) {
@@ -30,7 +122,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
   function publish(event) {
     if (!watching()) return;
     const participants = event.participants?.map(({ id, name, roomId: publicId, liveRoomId, avatarUrl }) => ({
-      id, name, roomId: id === details?.ownerId ? roomId : publicId ?? roomIdByLiveId.get(liveRoomId),
+      id, name, roomId: id === details?.ownerId ? roomId : roomIdByLiveId.get(liveRoomId) ?? publicId,
       liveRoomId,
       avatarUrl: avatarUrl ?? (id === details?.ownerId ? details?.avatarUrl : undefined)
     }));
@@ -259,7 +351,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     attach(next);
     await previous?.close().catch(() => {});
     if (!watching()) return;
-    const response = await next.goto(DOUYIN_ORIGIN + '/' + roomId, { waitUntil: 'domcontentloaded', timeout: 18_000 });
+    const response = await next.goto(roomUrl(roomId), { waitUntil: 'domcontentloaded', timeout: 18_000 });
     if (!watching()) return;
     if (!response?.ok()) throw new Error('网页返回 HTTP ' + (response?.status() ?? '?'));
     logger.info('直播间 %s 免登录页面已打开', roomId);
@@ -347,7 +439,7 @@ export async function observeDouyin({
     function check() {
       if (closing || signal?.aborted) return [];
       const opening = [];
-      for (const roomId of roomIds) {
+      for (const roomId of typeof roomIds === 'function' ? roomIds() : roomIds) {
         let observer = rooms.get(roomId);
         if (!canWatch(roomId)) {
           observer?.dispose();
@@ -365,7 +457,7 @@ export async function observeDouyin({
     await Promise.all(check());
     signal?.throwIfAborted();
     timer = setInterval(check, 5000);
-    return { close, refresh: check };
+    return { close, refresh: check, resolveRoom: input => resolveRoom(context, input) };
   } catch (error) {
     await close();
     throw error;

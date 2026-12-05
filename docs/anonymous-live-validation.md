@@ -1,5 +1,13 @@
 # 免登录直播间检测实测
 
+## 网页添加主播
+
+2026-12-05 在 Windows 上用 Node.js 24、Playwright 1.58.2 和缓存的 Chromium Headless Shell 145 运行 `npm.cmd run preview`，设置 `PORT=8130` 和隔离的 `DATA_DIR=data/web-add-validation`。普通沙箱在打开抖音时返回 `net::ERR_NAME_NOT_RESOLVED`，使用具备网络访问权限的本地进程后，预览能访问公开主页。
+
+用标准 Playwright MCP 在 Edge 158 中打开预览页，通过「添加主播」提交三个带分享参数的主页链接。三次均返回 HTTP 201，显示主播昵称并启用监控，其中一个房间标识为 `ToneTong`。重启同一个预览后，三条记录仍在。再次输入 `ToneTong` 返回 HTTP 200，页面提示已在列表。另一个直播间分享链接在抖音返回验证码页时仍可保存，页面提示等待主播资料。本轮只核对添加、去重和恢复，未验收三个新增房间的真实连麦事件。
+
+在同一 Windows 环境下运行 `npm.cmd test`，合成测试覆盖带点和下划线的标识、历史筛选、暂停、重复添加，以及重启后恢复。
+
 ## 环境与步骤
 
 2026-12-05，在 Windows 上使用 Edge 158 和 Playwright MCP。扩展 MCP 在创建独立浏览器上下文时返回 `Target.createBrowserContext: Not allowed`。标准 Playwright MCP 成功创建全新上下文，在三个独立标签页中并行打开目标直播间，观察后关闭临时上下文。

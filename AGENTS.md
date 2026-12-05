@@ -2,7 +2,7 @@
 
 ## 项目结构
 
-本仓库用于抖音直播连麦监控。程序入口是 `src/main.mjs`。监控状态、历史与通知在 `src/monitor.mjs`，浏览器采集在 `src/douyin.mjs`，独立解析逻辑在 `src/douyin-snapshot.mjs` 和 `src/protocol.mjs`，头像地址校验在 `src/douyin-avatar.mjs`。历史网页和接口在 `public/` 与 `src/history.mjs`。测试及合成样例在 `test/`，浏览器实测在 `docs/anonymous-live-validation.md`。
+本仓库用于抖音直播连麦监控。程序入口是 `src/main.mjs`。监控状态、历史与通知在 `src/monitor.mjs`，主播添加验证和浏览器采集在 `src/douyin.mjs`，房间标识和输入解析在 `src/douyin-room.mjs`，独立解析逻辑在 `src/douyin-snapshot.mjs` 和 `src/protocol.mjs`，头像地址校验在 `src/douyin-avatar.mjs`。监控网页和接口在 `public/` 与 `src/history.mjs`。测试及合成样例在 `test/`，浏览器实测在 `docs/anonymous-live-validation.md`。
 
 ## 开发与测试
 

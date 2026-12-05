@@ -135,6 +135,14 @@ function createSchema(db) {
     CREATE TABLE IF NOT EXISTS paused_rooms (
       room_id TEXT PRIMARY KEY
     );
+    CREATE TABLE IF NOT EXISTS added_rooms (
+      room_id TEXT PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS room_owners (
+      room_id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS room_owners_owner ON room_owners(owner_id);
     CREATE TABLE IF NOT EXISTS monitoring_control (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
@@ -182,6 +190,11 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   const douyinClock = createDouyinClock();
   createSchema(db);
   const queries = {
+    addedRooms: db.prepare('SELECT room_id FROM added_rooms ORDER BY rowid'),
+    addRoom: db.prepare('INSERT OR IGNORE INTO added_rooms VALUES (?)'),
+    roomsByOwner: db.prepare('SELECT room_id FROM room_owners WHERE owner_id = ?'),
+    setOwner: db.prepare(`INSERT INTO room_owners VALUES (?, ?)
+      ON CONFLICT(room_id) DO UPDATE SET owner_id = excluded.owner_id WHERE owner_id != excluded.owner_id`),
     monitoring: db.prepare('SELECT enabled FROM monitoring_control WHERE id = 1'),
     setMonitoring: db.prepare(`INSERT INTO monitoring_control VALUES (1, ?)
       ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled`),
@@ -200,6 +213,7 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
         observed_at = excluded.observed_at
       WHERE excluded.observed_at >= room_profiles.observed_at`),
     profiles: db.prepare('SELECT room_id, anchor, avatar_url FROM room_profiles'),
+    profile: db.prepare('SELECT anchor FROM room_profiles WHERE room_id = ?'),
     attachRoom: db.prepare(`INSERT INTO session_rooms VALUES (?, ?, ?)
       ON CONFLICT(session_id, room_id) DO UPDATE SET anchor = excluded.anchor
       WHERE excluded.anchor != ''`),
@@ -241,9 +255,32 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   const historicalAvatars = new Map();
   const availability = new Map();
   const pausedRooms = new Set(queries.pausedRooms.all().map(room => room.room_id));
-  const configuredIds = new Set(configuredRooms);
+  const configuredIds = new Set([...(configuredRooms ?? []), ...queries.addedRooms.all().map(room => room.room_id)]);
   let monitoringEnabled = queries.monitoring.get()?.enabled !== 0;
   let closed = false;
+
+  function addRoom({ roomId, anchor, ownerId, avatarUrl, broadcasting, pending }) {
+    const existing = configuredIds.has(roomId) ? roomId : ownerId && queries.roomsByOwner.all(ownerId)
+      .find(room => configuredIds.has(room.room_id))?.room_id;
+    roomId = existing || roomId;
+    const at = Date.now();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!existing) queries.addRoom.run(roomId);
+      if (ownerId) queries.setOwner.run(roomId, ownerId);
+      if (anchor) queries.setProfile.run(roomId, anchor, readAvatar(avatarUrl) ?? null, at);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    configuredIds.add(roomId);
+    if (!availability.has(roomId) && isEnabled(roomId) && typeof broadcasting === 'boolean') {
+      setAvailability({ roomId, at }, broadcasting);
+    }
+    if (existing) return { roomId, anchor: anchor || queries.profile.get(roomId)?.anchor || '', duplicate: true };
+    return { roomId, anchor: anchor ?? '', ...(pending ? { pending: true } : {}) };
+  }
 
   function isEnabled(roomId) {
     return monitoringEnabled && !pausedRooms.has(roomId);
@@ -423,6 +460,7 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
     };
     if (!event.roomId || event.at == null || !isEnabled(event.roomId)) return;
     if (event.type === 'profile') {
+      if (event.anchorId) queries.setOwner.run(event.roomId, event.anchorId);
       if (event.anchor || event.anchorAvatarUrl) {
         queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl ?? null, event.at);
       }
@@ -511,7 +549,7 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   function listRooms(now = douyinClock.now()) {
     const savedRooms = new Map(queries.rooms.all().map(room => [room.room_id, room]));
     const profiles = new Map(queries.profiles.all().map(profile => [profile.room_id, profile]));
-    const ids = configuredRooms ?? new Set([...savedRooms.keys(), ...profiles.keys()]);
+    const ids = configuredRooms ? configuredIds : new Set([...configuredIds, ...savedRooms.keys(), ...profiles.keys()]);
     return Array.from(ids, roomId => {
       const saved = savedRooms.get(roomId);
       const profile = profiles.get(roomId);
@@ -557,6 +595,6 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
 
   return {
     ingest, flush, listSessions, listRooms, isEnabled, setEnabled, isMonitoringEnabled, setMonitoringEnabled,
-    close, douyinClock,
+    addRoom, roomIds: () => configuredIds.values(), close, douyinClock,
   };
 }

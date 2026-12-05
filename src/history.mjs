@@ -1,12 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { DOUYIN_AVATAR_DOMAINS } from './douyin-avatar.mjs';
+import { isRoomId, parseRoomInput } from './douyin-room.mjs';
 
 const assets = new Map([
   ['/', ['../public/index.html', 'text/html; charset=utf-8']],
   ['/app.css', ['../public/app.css', 'text/css; charset=utf-8']],
   ['/app.mjs', ['../public/app.mjs', 'text/javascript; charset=utf-8']],
   ['/douyin-avatar.mjs', ['./douyin-avatar.mjs', 'text/javascript; charset=utf-8']],
+  ['/douyin-room.mjs', ['./douyin-room.mjs', 'text/javascript; charset=utf-8']],
 ]);
 
 const imageSources = DOUYIN_AVATAR_DOMAINS
@@ -39,39 +41,44 @@ function sessionQuery(params) {
   const rawLimit = params.get('limit') ?? '50';
   const limit = Number(rawLimit);
 
-  if (roomId && !/^\d{1,32}$/.test(roomId)) return { error: '直播间 ID 应为数字' };
+  if (roomId && !isRoomId(roomId)) return { error: '直播间标识无效' };
   if (!/^\d+$/.test(rawLimit) || !Number.isInteger(limit) || limit < 1 || limit > 200) {
     return { error: '每页记录数应介于 1 和 200 之间' };
   }
   return { roomId, limit };
 }
 
-async function updateMonitoring(request, response, saveEnabled, onMonitoringChanged) {
+async function readJson(request, response, limit) {
   const source = request.headers['sec-fetch-site'];
   if (source && source !== 'same-origin' && source !== 'none') {
-    sendJson(response, request.method, 403, { error: '请通过监控页修改开关' });
+    sendJson(response, request.method, 403, { error: '请通过监控页提交设置' });
     return;
   }
   if (request.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
-    sendJson(response, request.method, 415, { error: '开关设置需要使用 JSON' });
+    sendJson(response, request.method, 415, { error: '请使用 JSON 提交设置' });
     return;
   }
   let body = '';
   request.setEncoding('utf8');
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     body += chunk;
-    if (body.length > 256) {
+    if (body.length > limit) {
       request.resume();
-      sendJson(response, request.method, 413, { error: '开关设置内容过长' });
+      sendJson(response, request.method, 413, { error: '提交内容过长' });
       return;
     }
   }
-  let enabled;
   try {
-    enabled = JSON.parse(body)?.enabled;
+    return { value: JSON.parse(body) };
   } catch {
-    // The type check below also covers invalid JSON.
+    sendJson(response, request.method, 400, { error: '提交内容不是有效的 JSON' });
   }
+}
+
+async function updateMonitoring(request, response, saveEnabled, onMonitoringChanged) {
+  const body = await readJson(request, response, 256);
+  if (!body) return;
+  const enabled = body.value?.enabled;
   if (typeof enabled !== 'boolean') {
     sendJson(response, request.method, 400, { error: '请选择开启或暂停监控' });
     return;
@@ -85,7 +92,36 @@ async function updateMonitoring(request, response, saveEnabled, onMonitoringChan
   sendJson(response, request.method, 200, { enabled: updated });
 }
 
-export function createHistoryServer({ monitor, logger = console, onMonitoringChanged }) {
+async function addRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom }) {
+  const body = await readJson(request, response, 4096);
+  if (!body) return;
+  const input = parseRoomInput(body.value?.input);
+  if (!input) {
+    sendJson(response, request.method, 400, { error: '请输入有效的抖音号、主播主页或直播间链接' });
+    return;
+  }
+  let room;
+  try {
+    room = await resolveRoom?.(input);
+  } catch (error) {
+    logger.warn?.('解析抖音主播失败:', error.message);
+    sendJson(response, request.method, 502, { error: '抖音暂时无法访问，请稍后重试' });
+    return;
+  }
+  if (room === undefined) {
+    sendJson(response, request.method, 503, { error: '监控浏览器尚未就绪，请稍后重试' });
+    return;
+  }
+  if (!room) {
+    sendJson(response, request.method, 422, { error: '未能核实主播直播间，请检查地址或尝试输入抖音号' });
+    return;
+  }
+  const result = monitor.addRoom(room);
+  if (!result.duplicate) onMonitoringChanged?.();
+  sendJson(response, request.method, result.duplicate ? 200 : 201, result);
+}
+
+export function createHistoryServer({ monitor, logger = console, onMonitoringChanged, resolveRoom }) {
   const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => [
     route,
     { mime, body: readFileSync(new URL(filename, import.meta.url)) },
@@ -103,17 +139,23 @@ export function createHistoryServer({ monitor, logger = console, onMonitoringCha
     }
 
     try {
-      const roomMonitoring = /^\/api\/rooms\/(\d{1,32})\/monitoring$/.exec(url.pathname);
+      const monitoringPath = /^\/api\/rooms\/([^/]+)\/monitoring$/.exec(url.pathname);
+      const roomMonitoring = monitoringPath && isRoomId(monitoringPath[1]) ? monitoringPath[1] : undefined;
       const allMonitoring = url.pathname === '/api/monitoring';
       const monitoring = allMonitoring || roomMonitoring;
+      const rooms = url.pathname === '/api/rooms';
+      if (rooms && method === 'POST') {
+        await addRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom });
+        return;
+      }
       if (monitoring && method === 'PUT') {
         const saveEnabled = allMonitoring ? monitor.setMonitoringEnabled
-          : enabled => monitor.setEnabled(roomMonitoring[1], enabled);
+          : enabled => monitor.setEnabled(roomMonitoring, enabled);
         await updateMonitoring(request, response, saveEnabled, onMonitoringChanged);
         return;
       }
       if (monitoring || (method !== 'GET' && method !== 'HEAD')) {
-        const allow = monitoring ? 'PUT' : 'GET, HEAD';
+        const allow = monitoring ? 'PUT' : rooms ? 'GET, HEAD, POST' : 'GET, HEAD';
         sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: allow });
         return;
       }
@@ -122,7 +164,7 @@ export function createHistoryServer({ monitor, logger = console, onMonitoringCha
         send(response, method, 200, file.mime, file.body);
       } else if (url.pathname === '/healthz') {
         sendJson(response, method, 200, { status: 'ok' });
-      } else if (url.pathname === '/api/rooms') {
+      } else if (rooms) {
         const sampledAt = monitor.douyinClock.now();
         sendJson(response, method, 200, {
           rooms: monitor.listRooms(sampledAt), sampledAt, monitoringEnabled: monitor.isMonitoringEnabled(),

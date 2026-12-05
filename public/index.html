@@ -22,10 +22,12 @@
             <button id="monitoring-switch" class="anchor-switch" type="button" role="switch" aria-checked="false" disabled>
               <span class="anchor-switch-track" aria-hidden="true"></span>总开关
             </button>
-            <button id="refresh" class="button" type="button">刷新</button>
+            <button id="refresh" class="button button-secondary" type="button">刷新</button>
+            <button id="add-anchor" class="button" type="button" aria-haspopup="dialog">添加主播</button>
           </div>
         </div>
         <p class="monitoring-error" id="monitoring-error" role="alert" hidden>总开关设置保存失败，请重试。</p>
+        <p class="anchor-add-result" id="anchor-add-result" role="status"></p>
         <p class="status" id="status" role="status">正在加载主播和记录…</p>
         <div id="anchor-list" class="anchor-list" aria-busy="true"></div>
       </section>
@@ -44,5 +46,18 @@
         <noscript><p class="empty">请启用 JavaScript 以查看主播状态和连麦历史。</p></noscript>
       </section>
     </main>
+    <dialog id="anchor-dialog" class="anchor-dialog" aria-labelledby="anchor-dialog-title">
+      <form id="anchor-form" class="anchor-form">
+        <h2 id="anchor-dialog-title">添加主播</h2>
+        <label for="anchor-input">抖音号、主播主页或直播间链接</label>
+        <input id="anchor-input" name="input" type="text" required maxlength="2048"
+          autocomplete="off" autocapitalize="none" spellcheck="false" autofocus>
+        <p class="monitoring-error" id="anchor-form-error" role="alert"></p>
+        <div class="anchor-form-actions">
+          <button id="anchor-cancel" class="button button-secondary" type="button">取消</button>
+          <button id="anchor-submit" class="button" type="submit">添加</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

@@ -3,14 +3,15 @@ import { resolve } from 'node:path';
 import { createMonitor } from './monitor.mjs';
 import { createHistoryServer } from './history.mjs';
 import { observeDouyin } from './douyin.mjs';
+import { parseRoomInput } from './douyin-room.mjs';
 
 const defaults = '926248861661,812195156626,114687942812';
 
 function config(env, dryRun) {
   const rooms = [...new Set((env.DOUYIN_ROOMS || defaults).trim().split(/[\s,]+/).map(entry => {
-    const id = /^(?:https:\/\/live\.douyin\.com\/)?(\d{5,24})\/?$/.exec(entry)?.[1];
-    if (!id) throw new Error('DOYIN_ROOMS 必须使用直播间数字 ID 或 live.douyin.com 直播链接');
-    return id;
+    const room = parseRoomInput(entry);
+    if (!room?.roomId) throw new Error('DOUYIN_ROOMS 必须使用房间标识或 live.douyin.com 直播链接');
+    return room.roomId;
   }))];
   const ntfyTopic = dryRun ? 'local-preview' : env.NTFY_TOPIC?.trim();
   if (!ntfyTopic || !/^[a-zA-Z0-9_-]{1,64}$/.test(ntfyTopic)) {
@@ -41,7 +42,10 @@ async function main() {
   });
   const shutdown = new AbortController();
   let browser;
-  const server = createHistoryServer({ monitor, onMonitoringChanged: () => browser?.refresh() });
+  const server = createHistoryServer({
+    monitor, onMonitoringChanged: () => browser?.refresh(),
+    resolveRoom: input => browser?.resolveRoom(input),
+  });
   let listening = false;
   let closing;
   let sending;
@@ -86,7 +90,7 @@ async function main() {
     retry = setInterval(flush, 1000);
     flush();
     browser = await observeDouyin({
-      roomIds: settings.rooms,
+      roomIds: monitor.roomIds,
       isEnabled: monitor.isEnabled,
       clock: monitor.douyinClock,
       executablePath: settings.executablePath,
@@ -105,7 +109,7 @@ async function main() {
     if (shutdown.signal.aborted) return;
     browser.refresh();
     if (dryRun) console.info('本地预览已启用，ntfy 通知使用模拟响应。');
-    console.info('监控 %d 个抖音直播间，历史网页端口 %d', settings.rooms.length, settings.port);
+    console.info('监控 %d 个抖音直播间，历史网页端口 %d', [...monitor.roomIds()].length, settings.port);
   } catch (error) {
     await close();
     if (error.name !== 'AbortError') throw error;

@@ -1,4 +1,5 @@
 import { readAvatar } from './douyin-avatar.mjs';
+import { isRoomId } from './douyin-room.mjs';
 
 // JSON.parse source text preserves Douyin's 64-bit numeric IDs exactly.
 export function parseDouyinJson(text) {
@@ -59,7 +60,8 @@ function readHost(entry, room, at) {
   if (!liveRoomId || (!owner && ownerRooms.includes(room.liveRoomId))) return null;
   const avatarUrl = readAvatar(user.avatar_thumb, user.avatar_medium, user.avatar_large,
     owner ? room.avatarUrl : undefined);
-  const roomId = douyinId(user.web_rid);
+  const publicId = douyinId(user.web_rid) ?? user.web_rid;
+  const roomId = publicId !== '0' && isRoomId(publicId) ? publicId : undefined;
   return {
     id, name: user.nickname, liveRoomId, joinedAt: timestampMs(cohost.join_channel_time, at),
     ...(roomId ? { roomId } : {}),
