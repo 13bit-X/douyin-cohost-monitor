@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { DOUYIN_AVATAR_DOMAINS } from './douyin-avatar.mjs';
+import { parseDouyinCookies } from './douyin.mjs';
 import { isRoomId, parseRoomInput } from './douyin-room.mjs';
 
 const assets = new Map([
@@ -121,11 +122,53 @@ async function addRoom(request, response, { monitor, logger, onMonitoringChanged
   sendJson(response, request.method, result.duplicate ? 200 : 201, result);
 }
 
-export function createHistoryServer({ monitor, logger = console, onMonitoringChanged, resolveRoom }) {
+export function createHistoryServer({
+  monitor, logger = console, onMonitoringChanged, resolveRoom, cookieSettings, replaceCookies,
+}) {
   const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => [
     route,
     { mime, body: readFileSync(new URL(filename, import.meta.url)) },
   ]));
+  let savingCookie = false;
+
+  async function updateCookie(request, response) {
+    const body = await readJson(request, response, 32_800);
+    if (!body) return;
+    const header = body.value?.cookie;
+    if (typeof header !== 'string' || header.length > 16_384) {
+      sendJson(response, request.method, 400, { error: '请输入有效的 Cookie 请求头' });
+      return;
+    }
+    let cookies;
+    try {
+      cookies = parseDouyinCookies(header);
+    } catch {
+      sendJson(response, request.method, 400, { error: 'Cookie 必须为单行请求头，请检查格式或重名项' });
+      return;
+    }
+    if (header.trim() && !cookies.length) {
+      sendJson(response, request.method, 400, { error: '未找到可保存的 Cookie' });
+      return;
+    }
+    if (savingCookie) {
+      sendJson(response, request.method, 409, { error: '正在应用另一项 Cookie 设置，请稍后重试' });
+      return;
+    }
+    savingCookie = true;
+    try {
+      const update = replaceCookies?.(cookies, () => cookieSettings.save(header.trim(), cookies));
+      if (!update) {
+        sendJson(response, request.method, 503, { error: '监控浏览器尚未就绪，请稍后重试' });
+        return;
+      }
+      await update;
+      sendJson(response, request.method, 200, cookieSettings.status());
+    } catch {
+      sendJson(response, request.method, 500, { error: '无法保存或应用 Cookie，请检查格式后重试' });
+    } finally {
+      savingCookie = false;
+    }
+  }
 
   return createServer(async (request, response) => {
     const { method } = request;
@@ -139,6 +182,12 @@ export function createHistoryServer({ monitor, logger = console, onMonitoringCha
     }
 
     try {
+      if (url.pathname === '/api/settings/douyin-cookie' && cookieSettings) {
+        if (method === 'PUT') await updateCookie(request, response);
+        else if (method === 'GET' || method === 'HEAD') sendJson(response, method, 200, cookieSettings.status());
+        else sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: 'GET, HEAD, PUT' });
+        return;
+      }
       const monitoringPath = /^\/api\/rooms\/([^/]+)\/monitoring$/.exec(url.pathname);
       const roomMonitoring = monitoringPath && isRoomId(monitoringPath[1]) ? monitoringPath[1] : undefined;
       const allMonitoring = url.pathname === '/api/monitoring';

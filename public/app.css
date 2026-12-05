@@ -85,6 +85,9 @@ h1 { margin: 0; color: var(--ink); font-size: clamp(1.85rem, 4vw, 2.65rem); lett
   padding: .45rem .6rem;
 }
 .anchor-form-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: .35rem; }
+.cookie-status { margin: 0 0 .25rem; color: var(--muted); font-size: .875rem; }
+.cookie-form-actions { flex-wrap: wrap; }
+.cookie-clear { margin-inline-end: auto; }
 .anchor-add-result { margin: .5rem 0 0; color: var(--accent); font-size: .875rem; }
 .anchor-add-result:empty, .anchor-form .monitoring-error:empty { margin: 0; }
 .anchor-form .monitoring-error:empty { position: absolute; }

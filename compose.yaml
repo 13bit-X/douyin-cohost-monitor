@@ -8,6 +8,7 @@ services:
       - "${PUBLISH_ADDRESS:-0.0.0.0}:${HISTORY_PORT:-8080}:8080"
     environment:
       DOYIN_ROOMS: ${DOYIN_ROOMS:-926248861661,812195156626,114687942812}
+      DOYIN_COOKIE: ${DOYIN_COOKIE:-}
       NTFY_TOPIC: ${NTFY_TOPIC:?Set NTFY_TOPIC in .env}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
     volumes:

@@ -12,6 +12,8 @@
 
 用 `npm run preview` 启动本机预览，采集公开直播间并模拟 ntfy 通知。预览数据库位于 `data/preview/`。
 
+本地服务和 Compose 可通过 .env 中的 DOYIN_COOKIE 配置默认抖音 Cookie。监控页的「Cookie 设置」可实时切换 Chromium 会话，设置保存在监控数据目录的 douyin-cookie.json，优先于环境变量。预览使用独立数据目录，测试使用合成 Cookie。
+
 ## Edge 浏览器操作
 
 - 优先使用 Playwright MCP。无人值守或操作扩展已授权的标签页时，优先使用 `playwright-edge-extension`。需要查看完整标签页列表或操作扩展未授权的已有标签页时，使用 `playwright-edge`。经用户同意后才改用电脑控制。

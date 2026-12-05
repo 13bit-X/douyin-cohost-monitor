@@ -19,6 +19,7 @@ NTFY_TOPIC=replace-with-your-random-topic
 HISTORY_PORT=8080
 # NTFY_TOKEN=tk_your_publish_token
 # DOYIN_ROOMS=926248861661,812195156626,114687942812
+# DOYIN_COOKIE='cookie_name=value; another_cookie=value'
 ```
 
 ```bash
@@ -57,6 +58,22 @@ npm.cmd start
 ```
 
 本地数据库在 `data/history.sqlite3`，可通过 `DATA_DIR` 指定其他目录。`PORT` 默认 `8080`。可选的 `CHROMIUM_EXECUTABLE_PATH` 用来指定其他已安装的 Chromium 程序。
+
+## 配置抖音 Cookie
+
+在 Edge 开发者工具的「网络」中选中发往 `https://live.douyin.com/` 的直播间请求，复制请求头中的 Cookie 值。在监控页点击「Cookie 设置」，粘贴后保存。采集会切换到新会话。点击「恢复访客模式」可清除已配置的 Cookie。网页只显示是否已配置。
+
+网页设置保存在监控数据目录中的 `douyin-cookie.json`，重启后继续生效。通过公网配置时应使用带访问认证的 HTTPS 入口。
+
+在网页保存过设置前，也可在仓库根目录的 `.env` 中设置默认值。预览从进程环境读取默认值，并把自己的网页设置保存在 `data/preview/`。
+
+```dotenv
+DOYIN_COOKIE='cookie_name=value; another_cookie=value'
+```
+
+修改环境变量后需要重启本地服务，Compose 部署时用 `docker compose up -d --build` 应用。网页保存的设置优先于环境变量，包括网页明确选择的访客模式。
+
+配置的 Cookie 在打开直播间前加入 Chromium 会话，作用域为 `live.douyin.com`。登录后的 Cookie 可以代表你的账号，请保护环境变量和监控数据目录。如果 Cookie 过期，可以在网页里换新值。
 
 ## 实现与验收
 

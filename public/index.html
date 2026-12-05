@@ -23,6 +23,7 @@
               <span class="anchor-switch-track" aria-hidden="true"></span>总开关
             </button>
             <button id="refresh" class="button button-secondary" type="button">刷新</button>
+            <button id="cookie-settings" class="button button-secondary" type="button" aria-haspopup="dialog">Cookie 设置</button>
             <button id="add-anchor" class="button" type="button" aria-haspopup="dialog">添加主播</button>
           </div>
         </div>
@@ -56,6 +57,21 @@
         <div class="anchor-form-actions">
           <button id="anchor-cancel" class="button button-secondary" type="button">取消</button>
           <button id="anchor-submit" class="button" type="submit">添加</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="cookie-dialog" class="anchor-dialog" aria-labelledby="cookie-dialog-title">
+      <form id="cookie-form" class="anchor-form">
+        <h2 id="cookie-dialog-title">抖音 Cookie</h2>
+        <p id="cookie-status" class="cookie-status" role="status"></p>
+        <label for="cookie-input">直播间请求的 Cookie 值</label>
+        <input id="cookie-input" type="password" maxlength="16384" autocomplete="off"
+          autocapitalize="none" spellcheck="false" autofocus>
+        <p class="monitoring-error" id="cookie-form-error" role="alert"></p>
+        <div class="anchor-form-actions cookie-form-actions">
+          <button id="cookie-clear" class="button button-secondary cookie-clear" type="button" disabled>恢复访客模式</button>
+          <button id="cookie-close" class="button button-secondary" type="button">关闭</button>
+          <button id="cookie-submit" class="button" type="submit">保存</button>
         </div>
       </form>
     </dialog>

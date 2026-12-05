@@ -12,6 +12,16 @@ const anchorSubmit = document.querySelector('#anchor-submit');
 const anchorCancel = document.querySelector('#anchor-cancel');
 const anchorFormError = document.querySelector('#anchor-form-error');
 const anchorAddResult = document.querySelector('#anchor-add-result');
+const cookieButton = document.querySelector('#cookie-settings');
+const cookieDialog = document.querySelector('#cookie-dialog');
+const cookieForm = document.querySelector('#cookie-form');
+const cookieInput = document.querySelector('#cookie-input');
+const cookieStatus = document.querySelector('#cookie-status');
+const cookieError = document.querySelector('#cookie-form-error');
+const cookieClear = document.querySelector('#cookie-clear');
+const cookieClose = document.querySelector('#cookie-close');
+const cookieSubmit = document.querySelector('#cookie-submit');
+const cookiePath = './api/settings/douyin-cookie';
 const monitoringSwitch = document.querySelector('#monitoring-switch');
 const monitoringError = document.querySelector('#monitoring-error');
 const status = document.querySelector('#status');
@@ -45,6 +55,8 @@ let timerClock;
 let anchorRooms = [];
 let monitoringEnabled;
 let monitoringPending = false;
+let cookieConfigured;
+let cookieRead;
 const monitoringRequests = new Set();
 const monitoringErrors = new Set();
 
@@ -470,6 +482,43 @@ async function getJson(path, signal) {
   return response.json();
 }
 
+function showCookieStatus(configured) {
+  cookieConfigured = configured;
+  cookieStatus.textContent = configured ? '已配置 Cookie' : '当前使用访客模式';
+  cookieClear.disabled = !configured;
+}
+
+async function saveCookie(cookie) {
+  if (cookieSubmit.disabled) return;
+  cookieRead?.abort();
+  cookieError.textContent = '';
+  cookieInput.readOnly = cookieClose.disabled = cookieClear.disabled = cookieSubmit.disabled = true;
+  cookieSubmit.textContent = '正在应用…';
+  try {
+    const response = await fetch(new URL(cookiePath, import.meta.url), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cookie }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      cookieError.textContent = result.error || '无法保存 Cookie，请重试。';
+      return;
+    }
+    cookieForm.reset();
+    showCookieStatus(result.configured);
+    cookieStatus.textContent += '，新设置已应用。';
+    void load();
+  } catch {
+    cookieError.textContent = '无法确认 Cookie 是否已保存，请重新打开设置查看状态。';
+  } finally {
+    cookieInput.readOnly = cookieClose.disabled = cookieSubmit.disabled = false;
+    cookieClear.disabled = !cookieConfigured;
+    cookieSubmit.textContent = '保存';
+  }
+}
+
 async function load({ queryChanged = false, automatic = false } = {}) {
   currentRequest?.abort();
   const request = new AbortController();
@@ -519,6 +568,40 @@ async function load({ queryChanged = false, automatic = false } = {}) {
 }
 
 refreshButton.addEventListener('click', () => { void load(); });
+cookieButton.addEventListener('click', async () => {
+  cookieConfigured = undefined;
+  cookieClear.disabled = true;
+  cookieStatus.textContent = '正在读取设置…';
+  cookieError.textContent = '';
+  cookieDialog.showModal();
+  const request = new AbortController();
+  cookieRead = request;
+  try {
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
+    const { configured } = await getJson(cookiePath, signal);
+    if (!request.signal.aborted) showCookieStatus(configured);
+  } catch {
+    if (!request.signal.aborted) cookieStatus.textContent = '暂时无法读取配置状态。';
+  }
+});
+cookieForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const value = cookieInput.value.trim();
+  if (value) void saveCookie(value);
+  else {
+    cookieError.textContent = '请粘贴 Cookie 值。';
+    cookieInput.focus();
+  }
+});
+cookieClear.addEventListener('click', () => { void saveCookie(''); });
+cookieClose.addEventListener('click', () => cookieDialog.close());
+cookieDialog.addEventListener('cancel', event => {
+  if (cookieSubmit.disabled) event.preventDefault();
+});
+cookieDialog.addEventListener('close', () => {
+  cookieRead?.abort();
+  cookieForm.reset();
+});
 addAnchorButton.addEventListener('click', () => {
   anchorForm.reset();
   anchorFormError.textContent = '';

@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { createMonitor } from './monitor.mjs';
 import { createHistoryServer } from './history.mjs';
 import { observeDouyin } from './douyin.mjs';
+import { createCookieSettings } from './douyin-cookie-settings.mjs';
 import { parseRoomInput } from './douyin-room.mjs';
 
 const defaults = '926248861661,812195156626,114687942812';
@@ -24,13 +25,15 @@ function config(env, dryRun) {
   return {
     rooms, ntfyTopic, ntfyToken: dryRun ? undefined : env.NTFY_TOKEN?.trim(), port,
     host: dryRun ? '127.0.0.1' : env.HOST?.trim() || '0.0.0.0',
-    databasePath: resolve(directory, 'history.sqlite3'), executablePath: env.CHROMIUM_EXECUTABLE_PATH
+    databasePath: resolve(directory, 'history.sqlite3'), cookiePath: resolve(directory, 'douyin-cookie.json'),
+    executablePath: env.CHROMIUM_EXECUTABLE_PATH
   };
 }
 
 async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const settings = config(process.env, dryRun);
+  const cookieSettings = createCookieSettings(settings.cookiePath, process.env.DOUYIN_COOKIE);
   const monitor = createMonitor({
     ...settings,
     ...(dryRun ? {
@@ -45,6 +48,8 @@ async function main() {
   const server = createHistoryServer({
     monitor, onMonitoringChanged: () => browser?.refresh(),
     resolveRoom: input => browser?.resolveRoom(input),
+    cookieSettings,
+    replaceCookies: (cookies, save) => browser?.replaceCookies(cookies, save),
   });
   let listening = false;
   let closing;
@@ -94,6 +99,7 @@ async function main() {
       isEnabled: monitor.isEnabled,
       clock: monitor.douyinClock,
       executablePath: settings.executablePath,
+      cookies: cookieSettings.cookies,
       signal: shutdown.signal,
       onFatal(error) {
         console.error(error.message);

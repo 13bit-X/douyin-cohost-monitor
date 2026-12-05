@@ -12,6 +12,28 @@ const MESSAGE_FETCH = '/webcast/im/fetch/';
 const CHANNEL_HISTORY_MS = 10 * 60 * 1000;
 const PENDING_MS = 60 * 1000;
 
+export function parseDouyinCookies(header) {
+  const value = header?.trim().replace(/^cookie:\s*/i, '');
+  if (!value) return [];
+  if (/[\r\n]/.test(header)) throw new Error('DOUYIN_COOKIE 必须是单行 Cookie 请求头');
+
+  const cookies = [];
+  const names = new Set();
+  const cookiePair = /^([!#$%&'*+\-.^_`|~\dA-Za-z]+)=(.*)$/;
+  const cookieValue = /^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*$/;
+  for (const entry of value.split(';')) {
+    const pair = entry.trim();
+    if (!pair) continue;
+    const [, name, raw] = cookiePair.exec(pair) ?? [];
+    if (!name || names.has(name) || !cookieValue.test(raw.replace(/^"(.*)"$/, '$1'))) {
+      throw new Error('DOUYIN_COOKIE 格式无效或包含重名 Cookie');
+    }
+    names.add(name);
+    cookies.push({ name, value: raw, url: DOUYIN_ORIGIN });
+  }
+  return cookies;
+}
+
 function firstParty(url) {
   return (url.protocol === 'https:' || url.protocol === 'wss:') &&
     (url.hostname === 'douyin.com' || url.hostname.endsWith('.douyin.com'));
@@ -408,7 +430,8 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
 }
 
 export async function observeDouyin({
-  roomIds, executablePath, ingest, signal, onFatal, logger = console, clock, isEnabled = () => true,
+  roomIds, executablePath, cookies = [], ingest, signal, onFatal, logger = console, clock,
+  isEnabled = () => true,
 }) {
   signal?.throwIfAborted();
   const browser = await chromium.launch({
@@ -428,11 +451,22 @@ export async function observeDouyin({
   function stopOnAbort() { close().catch(error => logger.warn(error.message)); }
   signal?.addEventListener('abort', stopOnAbort, { once: true });
   browser.on('disconnected', () => { if (!closing) onFatal?.(new Error('Chromium 已断开')); });
-  try {
-    signal?.throwIfAborted();
-    const context = await browser.newContext({
+  async function openContext(nextCookies) {
+    const next = await browser.newContext({
       locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1280, height: 720 }
     });
+    try {
+      if (nextCookies.length) await next.addCookies(nextCookies);
+      return next;
+    } catch {
+      await next.close().catch(() => {});
+      signal?.throwIfAborted();
+      throw new Error('Chromium 无法加载抖音 Cookie');
+    }
+  }
+  try {
+    signal?.throwIfAborted();
+    let context = await openContext(cookies);
     const roomIdByLiveId = new Map();
     const rooms = new Map();
     const canWatch = roomId => !closing && !signal?.aborted && isEnabled(roomId);
@@ -457,7 +491,26 @@ export async function observeDouyin({
     await Promise.all(check());
     signal?.throwIfAborted();
     timer = setInterval(check, 5000);
-    return { close, refresh: check, resolveRoom: input => resolveRoom(context, input) };
+    return {
+      close, refresh: check, resolveRoom: input => resolveRoom(context, input),
+      async replaceCookies(nextCookies, save) {
+        const next = await openContext(nextCookies);
+        try {
+          signal?.throwIfAborted();
+          save();
+        } catch (error) {
+          await next.close().catch(() => {});
+          throw error;
+        }
+        const previous = context;
+        for (const observer of rooms.values()) observer.dispose();
+        rooms.clear();
+        roomIdByLiveId.clear();
+        context = next;
+        check();
+        void previous.close().catch(() => {});
+      },
+    };
   } catch (error) {
     await close();
     throw error;
