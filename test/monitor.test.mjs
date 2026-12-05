@@ -82,7 +82,10 @@ test('删除状态跨重启保留，重新添加取消清理，到期只移除�
 
 test('同一主播连麦从两个房间观察到时共享历史和首条通知', async (t) => {
   const { monitor, messages } = setup(t);
-  monitor.ingest(event('presence', { active: true, participants: [{ id: '1', name: '合成主播甲' }, { id: '2' }] }));
+  monitor.ingest(event('presence', {
+    active: true,
+    participants: [{ id: '1', name: '合成主播甲' }, { id: '2', liveRoomId: '7715724465316825999' }],
+  }));
   monitor.ingest(event('presence', { roomId: '1002', anchor: '合成主播乙', active: true, participants: [{ id: '2', name: '合成主播乙' }] }));
   monitor.ingest(event('battle', { battleId: '3001', at: ORIGIN + 100 }));
   await Promise.all([monitor.flush(), monitor.flush()]);
@@ -92,10 +95,11 @@ test('同一主播连麦从两个房间观察到时共享历史和首条通知',
   assert.equal(messages[0].headers.Authorization, 'Bearer synthetic-token');
   assert.equal(messages[0].body.title, '普通连麦开始');
   assert.equal(messages[0].body.click, 'https://live.douyin.com/1001');
+  assert.equal(messages[0].body.actions, undefined);
   const [session] = monitor.listSessions({ roomId: '1002' });
   assert.equal(session.notificationStatus, 'sent');
   assert.equal(session.rooms.length, 2);
-  assert.deepEqual(session.participants[1], { id: '2', name: '合成主播乙', roomId: '1002' });
+  assert.deepEqual(session.participants[1], { id: '2', name: '合成主播乙', roomId: '1002', liveRoomId: '7715724465316825999' });
   assert.deepEqual(session.rounds.map(({ battleId }) => battleId), ['3001']);
   assert.equal(monitor.listSessions().length, 1);
 });
@@ -103,6 +107,7 @@ test('同一主播连麦从两个房间观察到时共享历史和首条通知',
 test('九人连麦保存全部主播头像且在首条通知列出八位对方主播', async (t) => {
   const { monitor, messages } = setup(t);
   const avatarUrl = 'https://p3-webcast.douyinpic.com/img/fixture/avatar.png';
+  const liveRoomId = '7715724465316825998';
   const peers = Array.from({ length: 8 }, (_, index) => ({
     id: String(index + 2), name: `对方主播${index + 1}`, roomId: String(1002 + index), avatarUrl,
   }));
@@ -110,7 +115,7 @@ test('九人连麦保存全部主播头像且在首条通知列出八位对方�
     active: true,
     anchorId: '1',
     anchorAvatarUrl: avatarUrl,
-    participants: [{ id: '1', name: '原始名单中的本房主播' }, ...peers],
+    participants: [{ id: '1', name: '原始名单中的本房主播', liveRoomId }, ...peers],
   }));
   await monitor.flush();
   monitor.ingest(event('presence', {
@@ -124,8 +129,11 @@ test('九人连麦保存全部主播头像且在首条通知列出八位对方�
   assert.equal(messages.length, 1);
   assert.equal(messages[0].body.message,
     `「合成主播甲」与${peers.map(({ name }) => `「${name}」`).join('、')}开始普通连麦。`);
+  assert.equal(messages[0].body.click, `snssdk1128://webcast_room?id=${liveRoomId}`);
+  assert.deepEqual(messages[0].body.actions,
+    [{ action: 'view', label: '打开网页版', url: 'https://live.douyin.com/1001' }]);
   assert.deepEqual(monitor.listSessions()[0].participants, [
-    { id: '1', name: '合成主播甲', roomId: '1001', avatarUrl }, ...peers,
+    { id: '1', name: '合成主播甲', roomId: '1001', liveRoomId, avatarUrl }, ...peers,
   ]);
 });
 

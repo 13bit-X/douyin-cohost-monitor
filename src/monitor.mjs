@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readAvatar } from './douyin-avatar.mjs';
+import { roomUrl } from './douyin-room.mjs';
+import { douyinId } from './douyin-snapshot.mjs';
 
 const MAX_HISTORY_ROWS = 500;
 const MAX_CONCURRENT_NOTIFICATIONS = 3;
@@ -82,13 +84,21 @@ function broadcasterName(person) {
   return `「主播 ${person.id}」`;
 }
 
-function notificationMessage(event, kind) {
+function notificationPayload(event, kind) {
   const participants = sessionParticipants(event);
   const source = participants.find(person => isSourceAnchor(event, person));
   const anchor = broadcasterName({ name: event.anchor || source?.name, roomId: event.roomId });
   const counterparts = participants.filter(person => !isSourceAnchor(event, person)).map(broadcasterName);
   const subject = counterparts.length ? `${anchor}与${counterparts.join('、')}` : anchor;
-  return event.ongoing ? `${subject}的${kind}已在进行。` : `${subject}开始${kind}。`;
+  const webUrl = roomUrl(event.roomId);
+  const liveRoomId = douyinId(source?.liveRoomId);
+  const payload = {
+    title: event.ongoing ? '连麦已在进行' : `${kind}开始`,
+    message: event.ongoing ? `${subject}的${kind}已在进行。` : `${subject}开始${kind}。`,
+    click: liveRoomId ? `snssdk1128://webcast_room?id=${liveRoomId}` : webUrl,
+  };
+  if (liveRoomId) payload.actions = [{ action: 'view', label: '打开网页版', url: webUrl }];
+  return payload;
 }
 
 function mergeScores(previous, updates) {
@@ -438,12 +448,7 @@ export function createMonitor({
   function addSession(event, kind, endedAt = null) {
     const startedAt = event.startedAt ?? (event.ongoing || endedAt != null ? null : event.at);
     const session = queries.addSession.get(event.channelId, kind, startedAt, event.at, endedAt);
-    const title = event.ongoing ? '连麦已在进行' : `${kind}开始`;
-    const payload = JSON.stringify({
-      title,
-      message: notificationMessage(event, kind),
-      click: `https://live.douyin.com/${encodeURIComponent(event.roomId)}`,
-    });
+    const payload = JSON.stringify(notificationPayload(event, kind));
     const status = getNotificationSettings().enabled && endedAt == null ? 'pending' : 'skipped';
     queries.enqueue.run(session.id, status, payload, Date.now());
     return session;
