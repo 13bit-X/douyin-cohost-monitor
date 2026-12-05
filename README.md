@@ -44,6 +44,16 @@ docker compose logs -f monitor
 docker build -t douyin-cohost-monitor:local .
 ```
 
+### Docker Hub 镜像
+
+GitHub Actions 在每次推送到 `main` 时构建 Linux AMD64 镜像，确认容器的 `/healthz` 可用后，将 `latest` 和完整 Git 提交 SHA 两个标签推送到 Docker Hub。也可在 `main` 上手动运行 `Publish Docker image` 工作流。
+
+首次配置时，在 GitHub Actions 仓库变量中设置 `DOCKERHUB_USERNAME`，并将具有镜像推送权限的 Docker Hub 令牌保存在仓库密钥 `DOCKERHUB_TOKEN` 中。拉取私有镜像前需登录 Docker Hub。
+
+```bash
+docker pull y403321959/douyin-cohost-monitor:latest
+```
+
 ## 本地开发
 
 需要 Node.js 24 和 npm，编译采集器需要 Go 1.26 或更新版本。使用浏览器回退模式或通过主播主页添加监控时，还需要无头 Chromium。Linux 上可用 `npx playwright install --with-deps --only-shell chromium` 补齐系统依赖。Windows PowerShell 可运行以下命令。
