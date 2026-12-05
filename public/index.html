@@ -15,26 +15,33 @@
       </div>
     </header>
     <main class="layout page">
-      <div class="page-title">
-        <div>
-          <h1>连麦历史</h1>
-          <p>查看主播之间的连麦和逐轮结算分数。</p>
+      <section class="overview" aria-labelledby="overview-heading">
+        <div class="page-title">
+          <h1 id="overview-heading">监控主播</h1>
+          <div class="page-actions">
+            <button id="monitoring-switch" class="anchor-switch" type="button" role="switch" aria-checked="false" disabled>
+              <span class="anchor-switch-track" aria-hidden="true"></span>总开关
+            </button>
+            <button id="refresh" class="button" type="button">刷新</button>
+          </div>
         </div>
-        <button id="refresh" class="button" type="button">刷新记录</button>
-      </div>
-      <dl class="stats" aria-label="当前列表概况">
-        <div><dt>本页连麦</dt><dd id="total-sessions">—</dd></div>
-        <div><dt>进行中</dt><dd id="active-sessions">—</dd></div>
-        <div><dt>已结算轮次</dt><dd id="settled-rounds">—</dd></div>
-      </dl>
-      <section class="history" aria-label="连麦记录">
+        <p class="monitoring-error" id="monitoring-error" role="alert" hidden>总开关设置保存失败，请重试。</p>
+        <p class="status" id="status" role="status">正在加载主播和记录…</p>
+        <div id="anchor-list" class="anchor-list" aria-busy="true"></div>
+      </section>
+      <section id="history" class="history" aria-labelledby="history-heading">
+        <h2 id="history-heading">连麦历史</h2>
+        <dl class="stats" aria-label="当前列表概况">
+          <div><dt>本页连麦</dt><dd id="total-sessions">—</dd></div>
+          <div><dt>进行中</dt><dd id="active-sessions">—</dd></div>
+          <div><dt>已结算轮次</dt><dd id="settled-rounds">—</dd></div>
+        </dl>
         <div class="toolbar">
           <label>直播间<select id="room-filter"><option value="">全部直播间</option></select></label>
           <label>显示条数<select id="limit-filter"><option value="25">25 条</option><option value="50" selected>50 条</option><option value="100">100 条</option><option value="200">200 条</option></select></label>
-          <p class="status" id="status" role="status">正在加载记录…</p>
         </div>
         <div id="session-list" class="session-list" aria-busy="true"></div>
-        <noscript><p class="empty">请启用 JavaScript 以查看连麦历史。</p></noscript>
+        <noscript><p class="empty">请启用 JavaScript 以查看主播状态和连麦历史。</p></noscript>
       </section>
     </main>
   </body>

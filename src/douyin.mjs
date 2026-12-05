@@ -14,9 +14,10 @@ function firstParty(url) {
     (url.hostname === 'douyin.com' || url.hostname.endsWith('.douyin.com'));
 }
 
-function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
+function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isEnabled }) {
   let details;
   let active;
+  let disposed = false;
   let lastPresenceAt = 0;
   let watchStartedAt;
   const verified = new Map();
@@ -24,10 +25,13 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
   let settlementSequence = 0;
   const undecided = new Map();
   const pendingPresence = new Map();
+  const watching = () => !disposed && isEnabled(roomId);
 
   function publish(event) {
+    if (!watching()) return;
     const participants = event.participants?.map(({ id, name, roomId: publicId, liveRoomId, avatarUrl }) => ({
       id, name, roomId: id === details?.ownerId ? roomId : publicId ?? roomIdByLiveId.get(liveRoomId),
+      liveRoomId,
       avatarUrl: avatarUrl ?? (id === details?.ownerId ? details?.avatarUrl : undefined)
     }));
     const own = participants?.find(person => person.id === details?.ownerId);
@@ -73,7 +77,8 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
     const participants = snapshot.participants;
     const own = participants.find(person => person.liveRoomId === details?.liveRoomId &&
       person.id === details?.ownerId);
-    if (!own || !participants.some(person => person.liveRoomId && person.liveRoomId !== own.liveRoomId)) return;
+    if (details?.offline || !own ||
+        !participants.some(person => person.liveRoomId && person.liveRoomId !== own.liveRoomId)) return;
     const { channelId } = snapshot;
     const ongoing = snapshot.startedAt
       ? snapshot.startedAt < watchStartedAt
@@ -89,7 +94,10 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
       if (entry.round.type === 'battle') processRound(entry.round, entry.at);
     }
     if (snapshot.battle) processRound(snapshot.battle, at);
-    publish({ type: 'presence', active: true, channelId, at, participants, ongoing, startedAt: snapshot.startedAt });
+    publish({
+      type: 'presence', active: true, channelId, at, participants, ongoing,
+      startedAt: snapshot.startedAt, finishedBattleId: snapshot.finishedBattleId,
+    });
     for (const [, entry] of waiting) {
       if (entry.round.type === 'settlement') processRound(entry.round, entry.at);
     }
@@ -106,6 +114,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
       }
     }
     details = next;
+    publish({ type: 'profile', at, broadcasting: next.broadcasting });
     roomIdByLiveId.set(details.liveRoomId, roomId);
     if (next.offline || next.channelIds?.length === 0) {
       presence({ active: false, channelId: active }, at);
@@ -126,7 +135,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
 
   function applyRoster(payload, query, at) {
     if (details?.liveRoomId === query.liveRoomId) {
-      const snapshot = readHostRoster(payload, details, query, at);
+      const snapshot = readHostRoster(payload, details, query, clock?.now(at) ?? at);
       if (snapshot) presence(snapshot, at);
       return;
     }
@@ -174,18 +183,22 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
 
   function attach(tab) {
     tab.on('response', async response => {
-      if (tab !== page || !response.ok()) return;
+      if (tab !== page || !watching() || !response.ok()) return;
       const url = new URL(response.url());
       if (!firstParty(url) || ![ROOM_DETAILS, HOST_ROSTER, MESSAGE_FETCH].includes(url.pathname)) return;
       const at = Date.now();
       try {
+        if (clock && url.origin === DOUYIN_ORIGIN && !response.fromServiceWorker()) {
+          const headers = response.headers();
+          clock.sample(headers.date, headers.age, response.request().timing().startTime, at);
+        }
         if (url.pathname === MESSAGE_FETCH) {
           const body = await response.body();
-          if (tab !== page) return;
+          if (tab !== page || !watching()) return;
           processMessages(decodeResponse(body), at);
         } else {
           const body = parseDouyinJson(await response.text());
-          if (tab !== page) return;
+          if (tab !== page || !watching()) return;
           if (url.pathname === ROOM_DETAILS) setDetails(readRoomDetails(body), at);
           else {
             const query = {
@@ -201,17 +214,19 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
         }
         lastRoomSignal = Math.max(lastRoomSignal, at);
       } catch (error) {
-        if (url.pathname === HOST_ROSTER && tab === page) nextRosterRefresh = Date.now() + 30_000;
+        if (tab !== page || !watching()) return;
+        if (url.pathname === HOST_ROSTER) nextRosterRefresh = Date.now() + 30_000;
         diagnostic('读取直播数据失败', error);
       }
     });
 
     tab.on('websocket', socket => {
+      if (tab !== page || !watching()) return;
       const url = new URL(socket.url());
       if (!firstParty(url) || !url.pathname.startsWith('/webcast/im/push/')) return;
       disconnectedAt = undefined;
       socket.on('framereceived', ({ payload }) => {
-        if (tab !== page || typeof payload === 'string') return;
+        if (tab !== page || !watching() || typeof payload === 'string') return;
         lastRoomSignal = Date.now();
         lastPushAt = lastRoomSignal;
         disconnectedAt = undefined;
@@ -229,6 +244,10 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
   async function open(context) {
     const previous = page;
     const next = await context.newPage();
+    if (!watching()) {
+      await next.close().catch(() => {});
+      return;
+    }
     page = next;
     watchStartedAt = Date.now();
     lastRoomSignal = watchStartedAt;
@@ -239,7 +258,9 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
     undecided.clear();
     attach(next);
     await previous?.close().catch(() => {});
+    if (!watching()) return;
     const response = await next.goto(DOUYIN_ORIGIN + '/' + roomId, { waitUntil: 'domcontentloaded', timeout: 18_000 });
+    if (!watching()) return;
     if (!response?.ok()) throw new Error('网页返回 HTTP ' + (response?.status() ?? '?'));
     logger.info('直播间 %s 免登录页面已打开', roomId);
   }
@@ -264,6 +285,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
   }
 
   function check(context) {
+    if (!watching()) return;
     const now = Date.now();
     for (const [key, entry] of pending) if (now - entry.at > PENDING_MS) pending.delete(key);
     for (const [key, entry] of verified) {
@@ -274,6 +296,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
       inactiveWithoutPush || now - watchStartedAt > 120_000;
     if (!opening && (!page || page.isClosed() || stale || (disconnectedAt && now - disconnectedAt > 8000))) {
       opening = open(context).catch(error => {
+        if (!watching()) return;
         diagnostic('打开直播间失败', error);
         disconnectedAt = Date.now();
       }).finally(() => { opening = undefined; });
@@ -282,10 +305,19 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
     return opening;
   }
 
-  return { check };
+  function dispose() {
+    disposed = true;
+    const previous = page;
+    page = undefined;
+    void previous?.close().catch(() => {});
+  }
+
+  return { check, dispose };
 }
 
-export async function observeDouyin({ roomIds, executablePath, ingest, signal, onFatal, logger = console }) {
+export async function observeDouyin({
+  roomIds, executablePath, ingest, signal, onFatal, logger = console, clock, isEnabled = () => true,
+}) {
   signal?.throwIfAborted();
   const browser = await chromium.launch({
     headless: true,
@@ -310,12 +342,30 @@ export async function observeDouyin({ roomIds, executablePath, ingest, signal, o
       locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1280, height: 720 }
     });
     const roomIdByLiveId = new Map();
-    const rooms = roomIds.map(roomId => createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }));
-    const check = () => rooms.map(room => room.check(context));
+    const rooms = new Map();
+    const canWatch = roomId => !closing && !signal?.aborted && isEnabled(roomId);
+    function check() {
+      if (closing || signal?.aborted) return [];
+      const opening = [];
+      for (const roomId of roomIds) {
+        let observer = rooms.get(roomId);
+        if (!canWatch(roomId)) {
+          observer?.dispose();
+          rooms.delete(roomId);
+          continue;
+        }
+        if (!observer) {
+          observer = createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isEnabled: canWatch });
+          rooms.set(roomId, observer);
+        }
+        opening.push(observer.check(context));
+      }
+      return opening;
+    }
     await Promise.all(check());
     signal?.throwIfAborted();
     timer = setInterval(check, 5000);
-    return { close };
+    return { close, refresh: check };
   } catch (error) {
     await close();
     throw error;

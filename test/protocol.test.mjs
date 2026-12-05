@@ -36,7 +36,7 @@ const approvedAvatar = 'https://p3.douyinpic.com/avatar/host.png';
 
 function settings(status) {
   return bytes(2, payload(
-    integer(2, battleId), integer(3, startedAt), integer(6, channel), integer(40, status),
+    integer(2, battleId), integer(3, startedAt), integer(4, 300), integer(6, channel), integer(40, status),
   ));
 }
 
@@ -65,7 +65,7 @@ test('accepts an actual PK start and ignores duplicate status types and live sco
   });
   assert.deepEqual(result, {
     type: 'battle', channelId: channel, battleId, mode: 'PK',
-    sourceRoomId: firstRoom, at: startedAt, startedAt,
+    sourceRoomId: firstRoom, at: startedAt, startedAt, endsAt: startedAt + 300000,
   });
   assert.equal(decodeBattle({ method: 'LinkMicBattleMethod', payload: settings(2) }), null);
   assert.equal(decodeBattle({ method: 'LinkMicMethod', payload: integer(2, 202) }), null);

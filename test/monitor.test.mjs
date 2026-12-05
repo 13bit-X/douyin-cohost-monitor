@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createMonitor } from '../src/monitor.mjs';
+import { createHistoryServer } from '../src/history.mjs';
 
 const ORIGIN = 1_800_000_000_000;
 
@@ -113,7 +114,7 @@ test('各轮结算独立保留，重复结算保留已确认的零分', async (t
 test('启动时进行中的连麦持久保存且重启后不会重复通知', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'douyin-monitor-test-'));
   const databasePath = join(dir, 'monitor.sqlite');
-  const open = () => setup(t, { databasePath });
+  const open = () => setup(t, { databasePath, rooms: ['1001', '1002'] });
   const initial = open();
   try {
     const legacyParticipant = { id: '2', name: '合成主播乙' };
@@ -122,15 +123,38 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
     await initial.monitor.flush();
     assert.equal(initial.messages[0].body.title, '连麦已在进行');
     assert.equal(initial.monitor.listSessions()[0].startedAt, null);
+    initial.monitor.setEnabled('1002', false);
+    initial.monitor.setMonitoringEnabled(false);
     await initial.monitor.close();
 
     const restarted = open();
     try {
+      assert.equal(restarted.monitor.listRooms()[1].enabled, false);
+      assert.equal(restarted.monitor.isMonitoringEnabled(), false);
+      assert.equal(restarted.monitor.isEnabled('1001'), false);
+      assert.deepEqual(restarted.monitor.listRooms()[0], {
+        roomId: '1001',
+        anchor: '合成主播甲',
+        avatarUrl: null,
+        enabled: true,
+        active: null,
+        offline: false,
+        live: false,
+        channelId: null,
+        lastSeenAt: new Date(ORIGIN + 10).toISOString(),
+        peers: [],
+        mode: null,
+        timer: null,
+      });
       assert.deepEqual(restarted.monitor.listSessions()[0].participants, [legacyParticipant]);
+      restarted.monitor.setMonitoringEnabled(true);
+      assert.equal(restarted.monitor.isEnabled('1001'), true);
+      assert.equal(restarted.monitor.isEnabled('1002'), false);
       const avatarUrl = 'https://p3-webcast.douyinpic.com/img/fixture/avatar.png';
       restarted.monitor.ingest(event('presence', {
         active: true, ongoing: true, at: ORIGIN + 20, participants: [{ id: '2', avatarUrl }],
       }));
+      assert.equal(restarted.monitor.listRooms()[0].active, true);
       await restarted.monitor.flush();
       assert.equal(restarted.messages.length, 0);
       assert.equal(restarted.monitor.listSessions().length, 1);
@@ -146,11 +170,65 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
   }
 });
 
+test('网页支持单房间和全局暂停，恢复时保留房间设置和原会话', async (t) => {
+  const { monitor, messages } = setup(t, { rooms: ['1001', '1002'] });
+  const server = createHistoryServer({ monitor });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const put = (roomId, enabled, site = 'same-origin') => fetch(base + '/api/rooms/' + roomId + '/monitoring', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': site },
+    body: JSON.stringify({ enabled }),
+  });
+  monitor.ingest(event('presence', { active: true }));
+  await monitor.flush();
+  assert.equal((await put('1001', false, 'cross-site')).status, 403);
+  assert.equal((await put('1001', 'false')).status, 400);
+  assert.equal((await put('1234', false)).status, 404);
+  assert.deepEqual(await (await put('1001', false)).json(), { enabled: false });
+  assert.deepEqual(await (await put('1001', false)).json(), { enabled: false });
+  monitor.ingest(event('presence', { active: true, channelId: '2002', at: ORIGIN + 1 }));
+  monitor.ingest(event('presence', { roomId: '1002', active: false, at: ORIGIN + 1 }));
+  await monitor.flush();
+
+  const { rooms } = await fetch(base + '/api/rooms').then(response => response.json());
+  assert.deepEqual(rooms.map(({ enabled, active }) => [enabled, active]), [[false, null], [true, false]]);
+  assert.equal(monitor.listSessions().length, 1);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(await (await put('1001', true)).json(), { enabled: true });
+  monitor.ingest(event('presence', { active: true, at: ORIGIN + 2 }));
+  await monitor.flush();
+  assert.equal(monitor.listRooms()[0].active, true);
+  assert.equal(monitor.listSessions().length, 1);
+  assert.equal(messages.length, 1);
+
+  const putAll = enabled => fetch(base + '/api/monitoring', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }),
+  }).then(response => response.json());
+  await put('1002', false);
+  assert.deepEqual(await putAll(false), { enabled: false });
+  const paused = await fetch(base + '/api/rooms').then(response => response.json());
+  assert.equal(paused.monitoringEnabled, false);
+  assert.deepEqual(paused.rooms.map(({ enabled, active }) => [enabled, active]), [[true, null], [false, null]]);
+  monitor.ingest(event('presence', { active: true, channelId: '2003', at: ORIGIN + 3 }));
+  await monitor.flush();
+  assert.equal(monitor.listSessions().length, 1);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(await putAll(true), { enabled: true });
+  assert.equal(monitor.isEnabled('1001'), true);
+  assert.equal(monitor.isEnabled('1002'), false);
+});
+
 test('断开一个观察房间保留其他房间的活跃状态，结束后可开始下一场', async (t) => {
-  const { monitor, messages } = setup(t);
+  const { monitor, messages } = setup(t, { rooms: ['1001', '1002', '1003'] });
+  assert.deepEqual(monitor.listRooms().map(({ roomId, active }) => [roomId, active]), [
+    ['1001', null], ['1002', null], ['1003', null],
+  ]);
   monitor.ingest(event('presence', { active: true }));
   monitor.ingest(event('presence', { roomId: '1002', active: true }));
   monitor.ingest(event('presence', { active: false, at: ORIGIN + 10 }));
+  assert.deepEqual(monitor.listRooms().map(room => room.active), [false, true, null]);
   assert.equal(monitor.listSessions()[0].endedAt, null);
   monitor.ingest(event('presence', { roomId: '1002', active: false, at: ORIGIN + 20 }));
   assert.equal(monitor.listSessions()[0].endedAt, new Date(ORIGIN + 20).toISOString());
@@ -171,6 +249,91 @@ test('只收到历史结算时保存比分且不补发开始提醒', async (t) =
   assert.equal(session.endedAt, new Date(ORIGIN).toISOString());
   assert.equal(session.rounds[0].scores[0].score, 10);
   assert.equal(messages.length, 0);
+});
+
+test('主播卡片使用当前名单和服务器计时，结算后回到连麦正计时', (t) => {
+  const { monitor } = setup(t, { rooms: ['1001', '1002'] });
+  const avatarUrl = 'https://p3.douyinpic.com/avatar/anchor.png';
+  const host = { id: '1', name: '合成主播甲', roomId: '1001' };
+  const firstPeer = { id: '2', name: '合成主播乙' };
+  const newPeer = { id: '3', name: '合成主播丙', liveRoomId: '7715724465316825999', avatarUrl };
+
+  monitor.ingest(event('profile', { anchorAvatarUrl: avatarUrl }));
+  assert.equal(monitor.listRooms()[0].avatarUrl, avatarUrl);
+  assert.equal(monitor.listRooms()[0].active, null);
+  monitor.ingest(event('presence', { active: true, anchorId: '1', participants: [host, firstPeer] }));
+  assert.equal(monitor.listRooms()[0].timer, null);
+
+  const startedAt = ORIGIN - 1000;
+  monitor.ingest(event('presence', { active: true, at: ORIGIN + 1, startedAt, anchorId: '1', participants: [host, newPeer] }));
+  assert.deepEqual(monitor.listRooms()[0].peers, [newPeer]);
+  assert.deepEqual(monitor.listRooms()[0].timer, { direction: 'up', target: startedAt });
+
+  const battle = { battleId: '3001', startedAt: ORIGIN + 2, endsAt: ORIGIN + 300002, at: ORIGIN + 3 };
+  monitor.ingest(event('battle', battle));
+  assert.equal(monitor.listRooms()[0].mode, 'PK');
+  assert.deepEqual(monitor.listRooms()[0].timer, { direction: 'down', target: battle.endsAt });
+  monitor.ingest(event('settlement', { ...battle, at: ORIGIN + 4 }));
+  monitor.ingest(event('battle', { ...battle, at: ORIGIN + 5 }));
+  assert.equal(monitor.listRooms()[0].mode, null);
+  assert.deepEqual(monitor.listRooms()[0].timer, { direction: 'up', target: startedAt });
+
+  monitor.ingest(event('battle', { battleId: '3002', mode: '比拼', startedAt: ORIGIN + 6, at: ORIGIN + 7 }));
+  assert.equal(monitor.listRooms()[0].mode, '比拼');
+  assert.deepEqual(monitor.listRooms()[0].timer, { direction: 'up', target: ORIGIN + 6 });
+  monitor.ingest(event('presence', { active: false, at: ORIGIN + 8 }));
+  assert.equal(monitor.listRooms()[0].timer, null);
+  assert.deepEqual(monitor.listRooms()[0].peers, []);
+  assert.equal(monitor.listRooms()[0].avatarUrl, avatarUrl);
+});
+
+test('PK 计时以抖音响应时钟校准，系统时间快 11 秒时不会提前结束', (t) => {
+  const { monitor } = setup(t, { rooms: ['1001'] });
+  const clock = monitor.douyinClock;
+  const receivedAt = ORIGIN + 11_000;
+  const httpsDate = new Date(ORIGIN).toUTCString();
+  clock.sample(httpsDate, null, receivedAt - 40, receivedAt);
+  assert.equal(clock.now(receivedAt), ORIGIN + 520);
+
+  const endsAt = ORIGIN + 5000;
+  monitor.ingest(event('battle', { battleId: '3001', at: receivedAt, startedAt: ORIGIN - 175_000, endsAt }));
+  assert.equal(monitor.listRooms(receivedAt)[0].mode, null);
+  assert.deepEqual(monitor.listRooms(clock.now(receivedAt))[0].timer, { direction: 'down', target: endsAt });
+
+  clock.sample(new Date(ORIGIN - 30_000).toUTCString(), '30', receivedAt, receivedAt + 40);
+  assert.equal(clock.now(receivedAt + 40), ORIGIN + 560);
+  assert.equal(clock.now(receivedAt + 301_000), receivedAt + 301_000);
+});
+
+test('主播卡片优先使用房间资料头像，也可从历史读取同一直播间的头像', (t) => {
+  const { monitor } = setup(t, { rooms: ['1001'] });
+  const historical = 'https://p3.douyinpic.com/avatar/old.png';
+  const profile = 'https://p3.douyinpic.com/avatar/new.png';
+  monitor.ingest(event('presence', {
+    active: true, participants: [{ id: '1', roomId: '1001', avatarUrl: historical }],
+  }));
+  assert.equal(monitor.listRooms()[0].avatarUrl, historical);
+  monitor.ingest(event('profile', { at: ORIGIN + 1, anchorAvatarUrl: profile }));
+  assert.equal(monitor.listRooms()[0].avatarUrl, profile);
+});
+
+test('主播卡片区分已下播、等待观测和开播后未连麦', (t) => {
+  const { monitor } = setup(t, { rooms: ['1001'] });
+  const room = () => monitor.listRooms()[0];
+  assert.equal(room().active, null);
+  assert.equal(room().offline, false);
+  assert.equal(room().live, false);
+  monitor.ingest(event('profile', { broadcasting: false }));
+  monitor.ingest(event('presence', { active: false }));
+  monitor.ingest(event('profile', { broadcasting: true, at: ORIGIN - 1 }));
+  assert.equal(room().active, false);
+  assert.equal(room().offline, true);
+  monitor.ingest(event('profile', { broadcasting: true, at: ORIGIN + 1 }));
+  assert.equal(room().offline, false);
+  assert.equal(room().active, null);
+  monitor.ingest(event('presence', { active: false, at: ORIGIN + 1 }));
+  assert.equal(room().active, false);
+  assert.equal(room().live, true);
 });
 
 test('发送结果未知时保留状态，后续刷新不发送第二条通知', async (t) => {

@@ -225,6 +225,8 @@ export function decodeBattle({ method: name, payload } = {}) {
     }
 
     const startedAt = epochTime(uint(settings, 3));
+    const duration = Number(uint(settings, 4));
+    const endsAt = startedAt && duration > 0 ? startedAt + duration * 1000 : undefined;
     const participants = battleParticipants(fields, isSettlement ? 12 : 6);
     const scores = isSettlement ? settlementScores(fields, participants) : undefined;
     return {
@@ -234,6 +236,7 @@ export function decodeBattle({ method: name, payload } = {}) {
       mode: 'PK',
       ...roomMeta(fields),
       ...(startedAt === undefined ? {} : { startedAt }),
+      ...(!isSettlement && Number.isSafeInteger(endsAt) ? { endsAt } : {}),
       ...(participants.size ? { participants: [...participants.values()] } : {}),
       ...(scores ? { scores } : {}),
     };

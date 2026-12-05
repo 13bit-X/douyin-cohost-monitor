@@ -3,7 +3,10 @@ import { readAvatar } from './douyin-avatar.mjs';
 const roomFilter = document.querySelector('#room-filter');
 const limitFilter = document.querySelector('#limit-filter');
 const refreshButton = document.querySelector('#refresh');
+const monitoringSwitch = document.querySelector('#monitoring-switch');
+const monitoringError = document.querySelector('#monitoring-error');
 const status = document.querySelector('#status');
+const anchorList = document.querySelector('#anchor-list');
 const sessionList = document.querySelector('#session-list');
 const total = document.querySelector('#total-sessions');
 const active = document.querySelector('#active-sessions');
@@ -28,6 +31,13 @@ const notificationLabels = {
 let currentRequest;
 let renderedSessions;
 let renderedRoomOptions;
+let renderedAnchors;
+let timerClock;
+let anchorRooms = [];
+let monitoringEnabled;
+let monitoringPending = false;
+const monitoringRequests = new Set();
+const monitoringErrors = new Set();
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -74,7 +84,7 @@ function personForScore(participants, score) {
   return legacy && (!score.id || !legacy.id) ? legacy : undefined;
 }
 
-function personName(name, avatarUrl, className) {
+function personName(name, avatarUrl, { className, roomId, liveRoomId } = {}) {
   const person = element('span', className ? 'person-name ' + className : 'person-name');
   const avatar = element('span', 'person-avatar');
   const placeholder = element('span', 'avatar-placeholder', Array.from(name.trim())[0] || '·');
@@ -98,7 +108,16 @@ function personName(name, avatarUrl, className) {
     avatar.append(image);
   }
 
-  person.append(avatar, element('span', 'person-text', name));
+  const validId = /^[1-9]\d{0,24}$/;
+  const url = validId.test(roomId ?? '') ? 'https://live.douyin.com/' + roomId
+    : validId.test(liveRoomId ?? '') ? 'https://webcast.amemv.com/douyin/webcast/reflow/' + liveRoomId : null;
+  const label = element(url ? 'a' : 'span', 'person-text', name);
+  if (url) {
+    label.href = url;
+    label.target = '_blank';
+    label.rel = 'noopener noreferrer';
+  }
+  person.append(avatar, label);
   return person;
 }
 
@@ -132,9 +151,11 @@ function showPeople(session) {
 
 function fact(container, label, content) {
   const item = element('div');
+  const term = element('dt');
   const value = element('dd');
+  term.append(label);
   value.append(content);
-  item.append(element('dt', '', label), value);
+  item.append(term, value);
   container.append(item);
 }
 
@@ -181,7 +202,7 @@ function sessionCard(session, open) {
   details.open = open;
 
   const summary = element('summary');
-  const anchor = personName(host.name, host.avatarUrl, 'session-anchor');
+  const anchor = personName(host.name, host.avatarUrl, { className: 'session-anchor' });
   const partners = element('span', 'session-partner');
   if (peers.length) {
     partners.append(element('span', 'session-partner-label', '与'));
@@ -232,6 +253,184 @@ function renderRooms(rooms) {
   roomFilter.value = selected;
 }
 
+function anchorCard(room) {
+  const enabled = room.enabled !== false;
+  const watching = monitoringEnabled !== false && enabled;
+  const card = element('article', 'anchor-card');
+  const name = element('h2', 'anchor-name');
+  const identity = personName(roomLabel(room), room.avatarUrl, { roomId: room.roomId });
+  if (watching && room.live) {
+    const avatar = identity.firstElementChild;
+    const frame = element('span', 'live-avatar');
+    avatar.replaceWith(frame);
+    frame.append(avatar, element('span', 'live-avatar-label', '直播'));
+  }
+  name.append(identity);
+  let badge;
+  if (!watching) {
+    badge = element('span', 'chip anchor-state', '已暂停');
+  } else if (room.active) {
+    badge = element('span', 'chip anchor-state ' + (room.mode ? 'chip-pk' : 'chip-active'),
+      room.mode ? room.mode + '中' : '连麦中');
+  } else {
+    badge = element('span', 'chip anchor-state', room.offline ? '未开播' : room.active === false ? '未连麦' : '等待观测');
+  }
+  const header = element('div', 'anchor-header');
+  header.append(name, badge);
+  card.append(header);
+
+  if (watching && room.active) {
+    const details = element('dl', 'anchor-details');
+    const peers = element('ul', 'anchor-peers');
+    for (const peer of room.peers ?? []) {
+      const item = element('li');
+      const name = peer.name || (peer.roomId ? roomLabel(peer) : '主播 ' + peer.id);
+      item.append(personName(name, peer.avatarUrl, { roomId: peer.roomId, liveRoomId: peer.liveRoomId }));
+      peers.append(item);
+    }
+    fact(details, '连麦对象', peers.childElementCount ? peers : '等待识别');
+    if (room.timer) {
+      const countdown = room.timer.direction === 'down';
+      const direction = element('span', countdown ? 'timer-direction timer-down' : 'timer-direction timer-up');
+      const arrow = element('span', '', countdown ? '↓' : '↑');
+      arrow.setAttribute('aria-hidden', 'true');
+      direction.append(arrow, countdown ? '倒计时' : '正计时');
+      const timer = element('span', 'anchor-timer', '—');
+      timer.dataset.target = room.timer.target;
+      timer.dataset.direction = room.timer.direction;
+      timer.setAttribute('role', 'timer');
+      fact(details, direction, timer);
+    } else {
+      fact(details, '计时', '未获取');
+    }
+    card.append(details);
+  }
+
+  const footer = element('div', 'anchor-footer');
+  const monitor = element('button', 'anchor-switch');
+  monitor.type = 'button';
+  monitor.dataset.roomId = room.roomId;
+  monitor.dataset.anchorControl = 'monitoring';
+  monitor.setAttribute('role', 'switch');
+  monitor.setAttribute('aria-label', roomLabel(room) + '的监控');
+  monitor.setAttribute('aria-checked', String(enabled));
+  if (monitoringRequests.has(room.roomId)) monitor.setAttribute('aria-disabled', 'true');
+  const track = element('span', 'anchor-switch-track');
+  track.setAttribute('aria-hidden', 'true');
+  monitor.append(track, '监控');
+
+  const history = element('button', 'anchor-history', '查看历史');
+  history.type = 'button';
+  history.dataset.roomId = room.roomId;
+  history.dataset.anchorControl = 'history';
+  history.setAttribute('aria-label', '查看' + roomLabel(room) + '的连麦历史');
+  footer.append(monitor, history);
+  card.append(footer);
+  if (monitoringErrors.has(room.roomId)) {
+    const error = element('p', 'anchor-switch-error', '监控设置保存失败，请重试。');
+    error.setAttribute('role', 'alert');
+    card.append(error);
+  }
+  return card;
+}
+
+function renderAnchors(rooms) {
+  anchorRooms = rooms;
+  const key = JSON.stringify([
+    monitoringEnabled,
+    rooms.map(({ lastSeenAt, ...room }) => room),
+    [...monitoringRequests],
+    [...monitoringErrors],
+  ]);
+  if (renderedAnchors === key) return;
+  renderedAnchors = key;
+  const focused = anchorList.contains(document.activeElement) && document.activeElement.dataset;
+  const cards = rooms.map(anchorCard);
+  anchorList.replaceChildren(...(cards.length ? cards : [element('p', 'empty', '暂无监控主播。')]));
+  if (focused?.anchorControl) {
+    [...anchorList.querySelectorAll('button[data-anchor-control]')].find(button =>
+      button.dataset.roomId === focused.roomId && button.dataset.anchorControl === focused.anchorControl)
+      ?.focus({ preventScroll: true });
+  }
+}
+
+function renderMonitoringSwitch() {
+  monitoringSwitch.disabled = monitoringEnabled === undefined;
+  monitoringSwitch.setAttribute('aria-checked', String(monitoringEnabled === true));
+  monitoringSwitch.setAttribute('aria-busy', String(monitoringPending));
+  if (monitoringPending) monitoringSwitch.setAttribute('aria-disabled', 'true');
+  else monitoringSwitch.removeAttribute('aria-disabled');
+}
+
+async function saveMonitoring(path, enabled) {
+  const response = await fetch(new URL(path, import.meta.url), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  const result = await response.json();
+  if (typeof result.enabled !== 'boolean') throw new Error('监控状态无效');
+  return result.enabled;
+}
+
+function withoutLiveData(room) {
+  return { ...room, active: null, live: false, offline: false };
+}
+
+async function toggleMasterMonitoring() {
+  if (monitoringEnabled === undefined || monitoringPending) return;
+  monitoringPending = true;
+  monitoringError.hidden = true;
+  renderMonitoringSwitch();
+  try {
+    monitoringEnabled = await saveMonitoring('./api/monitoring', !monitoringEnabled);
+    renderAnchors(anchorRooms.map(withoutLiveData));
+  } catch {
+    monitoringError.hidden = false;
+    return;
+  } finally {
+    monitoringPending = false;
+    renderMonitoringSwitch();
+  }
+  void load();
+}
+
+async function toggleMonitoring(roomId) {
+  const room = anchorRooms.find(entry => entry.roomId === roomId);
+  if (!room || monitoringRequests.has(roomId)) return;
+  monitoringRequests.add(roomId);
+  monitoringErrors.delete(roomId);
+  renderAnchors(anchorRooms);
+  try {
+    const enabled = await saveMonitoring('./api/rooms/' + roomId + '/monitoring', room.enabled === false);
+    anchorRooms = anchorRooms.map(entry => entry.roomId === roomId
+      ? { ...withoutLiveData(entry), enabled }
+      : entry);
+  } catch {
+    monitoringErrors.add(roomId);
+    return;
+  } finally {
+    monitoringRequests.delete(roomId);
+    renderAnchors(anchorRooms);
+  }
+  void load();
+}
+
+function updateTimers() {
+  if (!timerClock) return;
+  const now = timerClock.sampledAt + (performance.now() - timerClock.receivedAt);
+  for (const timer of anchorList.querySelectorAll('[data-target]')) {
+    const target = Number(timer.dataset.target);
+    const seconds = Math.max(0, timer.dataset.direction === 'down'
+      ? Math.ceil((target - now) / 1000)
+      : Math.floor((now - target) / 1000));
+    const value = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+    if (timer.textContent !== value) timer.textContent = value;
+  }
+}
+
 function renderSessions(sessions) {
   const key = JSON.stringify([roomFilter.value, sessions]);
   if (renderedSessions === key) return;
@@ -274,29 +473,36 @@ async function load({ queryChanged = false, automatic = false } = {}) {
     total.textContent = active.textContent = settled.textContent = '—';
     status.textContent = '正在加载记录…';
   }
+  anchorList.setAttribute('aria-busy', 'true');
   sessionList.setAttribute('aria-busy', 'true');
   refreshButton.disabled = true;
   const params = new URLSearchParams({ limit: limitFilter.value });
   if (roomFilter.value) params.set('roomId', roomFilter.value);
 
   try {
-    const [{ rooms }, { sessions }] = await Promise.all([
-      getJson('./api/rooms', signal),
+    const [{ rooms, sampledAt, receivedAt, monitoringEnabled: masterEnabled }, { sessions }] = await Promise.all([
+      getJson('./api/rooms', signal).then(data => ({ ...data, receivedAt: performance.now() })),
       getJson('./api/sessions?' + params, signal),
     ]);
     if (currentRequest !== request) return;
+    monitoringEnabled = masterEnabled !== false;
+    renderMonitoringSwitch();
     renderRooms(rooms);
+    renderAnchors(rooms);
+    if (Number.isFinite(sampledAt)) timerClock = { sampledAt, receivedAt };
+    updateTimers();
     renderSessions(sessions);
     status.classList.remove('status-error');
     status.textContent = '更新于 ' + clock.format(new Date());
   } catch (error) {
     if (currentRequest !== request || error.name === 'AbortError') return;
     status.classList.add('status-error');
-    status.textContent = sessionList.childElementCount
-      ? '刷新失败，当前显示上次读取的记录。'
-      : '暂时无法读取记录，请稍后刷新。';
+    status.textContent = renderedAnchors !== undefined
+      ? '刷新失败，主播卡片显示上次读取的状态。'
+      : '暂时无法读取主播状态和记录，请稍后刷新。';
   } finally {
     if (currentRequest === request) {
+      anchorList.setAttribute('aria-busy', 'false');
       sessionList.setAttribute('aria-busy', 'false');
       refreshButton.disabled = false;
     }
@@ -304,8 +510,24 @@ async function load({ queryChanged = false, automatic = false } = {}) {
 }
 
 refreshButton.addEventListener('click', () => { void load(); });
+monitoringSwitch.addEventListener('click', () => { void toggleMasterMonitoring(); });
+anchorList.addEventListener('click', event => {
+  const control = event.target.closest('button[data-anchor-control]');
+  if (!control) return;
+  const { roomId, anchorControl } = control.dataset;
+  if (anchorControl === 'monitoring') {
+    void toggleMonitoring(roomId);
+    return;
+  }
+  if (roomFilter.value !== roomId) {
+    roomFilter.value = roomId;
+    void load({ queryChanged: true });
+  }
+  roomFilter.focus();
+});
 roomFilter.addEventListener('change', () => { void load({ queryChanged: true }); });
 limitFilter.addEventListener('change', () => { void load({ queryChanged: true }); });
+setInterval(updateTimers, 250);
 setInterval(() => {
   if (document.visibilityState === 'visible' && !refreshButton.disabled) void load({ automatic: true });
 }, 15000);

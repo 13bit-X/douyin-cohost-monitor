@@ -46,18 +46,53 @@ function sessionQuery(params) {
   return { roomId, limit };
 }
 
-export function createHistoryServer({ monitor, logger = console }) {
+async function updateMonitoring(request, response, saveEnabled, onMonitoringChanged) {
+  const source = request.headers['sec-fetch-site'];
+  if (source && source !== 'same-origin' && source !== 'none') {
+    sendJson(response, request.method, 403, { error: '请通过监控页修改开关' });
+    return;
+  }
+  if (request.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
+    sendJson(response, request.method, 415, { error: '开关设置需要使用 JSON' });
+    return;
+  }
+  let body = '';
+  request.setEncoding('utf8');
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    body += chunk;
+    if (body.length > 256) {
+      request.resume();
+      sendJson(response, request.method, 413, { error: '开关设置内容过长' });
+      return;
+    }
+  }
+  let enabled;
+  try {
+    enabled = JSON.parse(body)?.enabled;
+  } catch {
+    // The type check below also covers invalid JSON.
+  }
+  if (typeof enabled !== 'boolean') {
+    sendJson(response, request.method, 400, { error: '请选择开启或暂停监控' });
+    return;
+  }
+  const updated = saveEnabled(enabled);
+  if (updated === null) {
+    sendJson(response, request.method, 404, { error: '这个直播间未配置监控' });
+    return;
+  }
+  onMonitoringChanged?.();
+  sendJson(response, request.method, 200, { enabled: updated });
+}
+
+export function createHistoryServer({ monitor, logger = console, onMonitoringChanged }) {
   const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => [
     route,
     { mime, body: readFileSync(new URL(filename, import.meta.url)) },
   ]));
 
-  return createServer((request, response) => {
+  return createServer(async (request, response) => {
     const { method } = request;
-    if (method !== 'GET' && method !== 'HEAD') {
-      sendJson(response, method, 405, { error: '仅支持 GET 和 HEAD' }, { Allow: 'GET, HEAD' });
-      return;
-    }
 
     let url;
     try {
@@ -68,13 +103,30 @@ export function createHistoryServer({ monitor, logger = console }) {
     }
 
     try {
+      const roomMonitoring = /^\/api\/rooms\/(\d{1,32})\/monitoring$/.exec(url.pathname);
+      const allMonitoring = url.pathname === '/api/monitoring';
+      const monitoring = allMonitoring || roomMonitoring;
+      if (monitoring && method === 'PUT') {
+        const saveEnabled = allMonitoring ? monitor.setMonitoringEnabled
+          : enabled => monitor.setEnabled(roomMonitoring[1], enabled);
+        await updateMonitoring(request, response, saveEnabled, onMonitoringChanged);
+        return;
+      }
+      if (monitoring || (method !== 'GET' && method !== 'HEAD')) {
+        const allow = monitoring ? 'PUT' : 'GET, HEAD';
+        sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: allow });
+        return;
+      }
       const file = staticFiles.get(url.pathname);
       if (file) {
         send(response, method, 200, file.mime, file.body);
       } else if (url.pathname === '/healthz') {
         sendJson(response, method, 200, { status: 'ok' });
       } else if (url.pathname === '/api/rooms') {
-        sendJson(response, method, 200, { rooms: monitor.listRooms() });
+        const sampledAt = monitor.douyinClock.now();
+        sendJson(response, method, 200, {
+          rooms: monitor.listRooms(sampledAt), sampledAt, monitoringEnabled: monitor.isMonitoringEnabled(),
+        });
       } else if (url.pathname === '/api/sessions') {
         const query = sessionQuery(url.searchParams);
         if (query.error) {
@@ -86,8 +138,8 @@ export function createHistoryServer({ monitor, logger = console }) {
         sendJson(response, method, 404, { error: '页面不存在' });
       }
     } catch (error) {
-      logger.error?.('读取连麦历史失败', error);
-      sendJson(response, method, 500, { error: '暂时无法读取连麦历史' });
+      logger.error?.('处理监控请求失败', error);
+      sendJson(response, method, 500, { error: '暂时无法处理监控请求' });
     }
   });
 }

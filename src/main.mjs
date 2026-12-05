@@ -39,9 +39,9 @@ async function main() {
       }
     } : {})
   });
-  const server = createHistoryServer({ monitor });
   const shutdown = new AbortController();
   let browser;
+  const server = createHistoryServer({ monitor, onMonitoringChanged: () => browser?.refresh() });
   let listening = false;
   let closing;
   let sending;
@@ -87,6 +87,8 @@ async function main() {
     flush();
     browser = await observeDouyin({
       roomIds: settings.rooms,
+      isEnabled: monitor.isEnabled,
+      clock: monitor.douyinClock,
       executablePath: settings.executablePath,
       signal: shutdown.signal,
       onFatal(error) {
@@ -101,6 +103,7 @@ async function main() {
       }
     });
     if (shutdown.signal.aborted) return;
+    browser.refresh();
     if (dryRun) console.info('本地预览已启用，ntfy 通知使用模拟响应。');
     console.info('监控 %d 个抖音直播间，历史网页端口 %d', settings.rooms.length, settings.port);
   } catch (error) {

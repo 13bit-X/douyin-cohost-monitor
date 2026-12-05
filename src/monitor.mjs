@@ -4,6 +4,7 @@ import { readAvatar } from './douyin-avatar.mjs';
 const NTFY_URL = 'https://ntfy.sh/';
 const MAX_HISTORY_ROWS = 500;
 const MAX_CONCURRENT_NOTIFICATIONS = 3;
+const CLOCK_SAMPLE_MAX_AGE = 5 * 60_000;
 
 const asId = (value) => value == null ? '' : String(value).trim();
 const asName = (value) => typeof value === 'string' ? value.trim() : '';
@@ -12,6 +13,27 @@ const asIso = (value) => value == null ? null : new Date(value).toISOString();
 function asTime(value) {
   const time = typeof value === 'number' ? value : Date.parse(value ?? '');
   return Number.isFinite(time) && Math.abs(time) <= 8.64e15 ? Math.trunc(time) : null;
+}
+
+function createDouyinClock() {
+  let offset = 0;
+  let observedAt = -Infinity;
+  return {
+    sample(dateHeader, ageHeader, sentAt, receivedAt) {
+      const upstreamDate = Date.parse(dateHeader);
+      const roundTrip = receivedAt - sentAt;
+      if (!Number.isFinite(upstreamDate) || Number(ageHeader ?? 0) !== 0 ||
+          !(roundTrip >= 0 && roundTrip <= 2000) || receivedAt < observedAt) return;
+      // The HTTP date has one-second precision. Estimate the response clock at receipt.
+      const difference = upstreamDate + 500 + roundTrip / 2 - receivedAt;
+      if (Math.abs(difference) > CLOCK_SAMPLE_MAX_AGE) return;
+      observedAt = receivedAt;
+      offset = Math.round(difference);
+    },
+    now(at = Date.now()) {
+      return at >= observedAt - 2000 && at - observedAt <= CLOCK_SAMPLE_MAX_AGE ? at + offset : at;
+    },
+  };
 }
 
 function samePerson(first, second) {
@@ -25,6 +47,8 @@ function mergeParticipants(previous, updates) {
     const person = { id: asId(item?.id), name: asName(item?.name), roomId: asId(item?.roomId) };
     for (const key of Object.keys(person)) if (!person[key]) delete person[key];
     if (!Object.keys(person).length) continue;
+    const liveRoomId = asId(item?.liveRoomId);
+    if (liveRoomId) person.liveRoomId = liveRoomId;
     const avatarUrl = readAvatar(item?.avatarUrl);
     if (avatarUrl) person.avatarUrl = avatarUrl;
     const index = previous.findIndex((known) => samePerson(known, person));
@@ -108,6 +132,19 @@ function createSchema(db) {
       last_seen_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS room_status_session ON room_status(session_id);
+    CREATE TABLE IF NOT EXISTS paused_rooms (
+      room_id TEXT PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS monitoring_control (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+    );
+    CREATE TABLE IF NOT EXISTS room_profiles (
+      room_id TEXT PRIMARY KEY,
+      anchor TEXT NOT NULL,
+      avatar_url TEXT,
+      observed_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS session_rooms (
       session_id INTEGER NOT NULL REFERENCES sessions(id),
       room_id TEXT NOT NULL,
@@ -138,17 +175,31 @@ function createSchema(db) {
   `);
 }
 
-export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = fetch, logger = console }) {
+export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic, ntfyToken, fetchImpl = fetch, logger = console }) {
   const topic = asId(ntfyTopic);
   if (topic && !/^[a-zA-Z0-9_-]{1,64}$/.test(topic)) throw new Error('NTFY_TOPIC 格式无效');
   const db = new DatabaseSync(databasePath);
+  const douyinClock = createDouyinClock();
   createSchema(db);
   const queries = {
+    monitoring: db.prepare('SELECT enabled FROM monitoring_control WHERE id = 1'),
+    setMonitoring: db.prepare(`INSERT INTO monitoring_control VALUES (1, ?)
+      ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled`),
+    pausedRooms: db.prepare('SELECT room_id FROM paused_rooms'),
+    pauseRoom: db.prepare('INSERT OR IGNORE INTO paused_rooms VALUES (?)'),
+    resumeRoom: db.prepare('DELETE FROM paused_rooms WHERE room_id = ?'),
     roomStatus: db.prepare(`SELECT rs.*, s.channel_id FROM room_status rs
       LEFT JOIN sessions s ON s.id = rs.session_id WHERE rs.room_id = ?`),
     setRoomStatus: db.prepare(`INSERT INTO room_status VALUES (?, ?, ?, ?)
       ON CONFLICT(room_id) DO UPDATE SET anchor = excluded.anchor,
       session_id = excluded.session_id, last_seen_at = excluded.last_seen_at`),
+    setProfile: db.prepare(`INSERT INTO room_profiles VALUES (?, ?, ?, ?)
+      ON CONFLICT(room_id) DO UPDATE SET
+        anchor = COALESCE(NULLIF(excluded.anchor, ''), room_profiles.anchor),
+        avatar_url = COALESCE(excluded.avatar_url, room_profiles.avatar_url),
+        observed_at = excluded.observed_at
+      WHERE excluded.observed_at >= room_profiles.observed_at`),
+    profiles: db.prepare('SELECT room_id, anchor, avatar_url FROM room_profiles'),
     attachRoom: db.prepare(`INSERT INTO session_rooms VALUES (?, ?, ?)
       ON CONFLICT(session_id, room_id) DO UPDATE SET anchor = excluded.anchor
       WHERE excluded.anchor != ''`),
@@ -177,17 +228,72 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
     historyRooms: db.prepare('SELECT room_id AS roomId, anchor FROM session_rooms WHERE session_id = ? ORDER BY room_id'),
     historyRounds: db.prepare(`SELECT * FROM rounds WHERE session_id = ?
       ORDER BY COALESCE(started_at, first_seen_at), first_seen_at, battle_id`),
-    rooms: db.prepare(`SELECT rs.room_id, rs.anchor, rs.last_seen_at, s.channel_id FROM room_status rs
-      LEFT JOIN sessions s ON s.id = rs.session_id ORDER BY rs.room_id`),
+    historicalAvatar: db.prepare(`SELECT person.value ->> '$.avatarUrl' AS avatar_url
+      FROM session_rooms r JOIN sessions s ON s.id = r.session_id, json_each(s.participants) person
+      WHERE r.room_id = ? AND person.value ->> '$.roomId' = r.room_id
+        AND person.value ->> '$.avatarUrl' IS NOT NULL
+      ORDER BY s.first_seen_at DESC, s.id DESC LIMIT 1`),
+    rooms: db.prepare('SELECT room_id, anchor, last_seen_at FROM room_status ORDER BY room_id'),
   };
   const publications = new Set();
+  const liveRooms = new Map();
+  const liveBattles = new Map();
+  const historicalAvatars = new Map();
+  const availability = new Map();
+  const pausedRooms = new Set(queries.pausedRooms.all().map(room => room.room_id));
+  const configuredIds = new Set(configuredRooms);
+  let monitoringEnabled = queries.monitoring.get()?.enabled !== 0;
   let closed = false;
+
+  function isEnabled(roomId) {
+    return monitoringEnabled && !pausedRooms.has(roomId);
+  }
+
+  function isMonitoringEnabled() {
+    return monitoringEnabled;
+  }
+
+  function setMonitoringEnabled(enabled) {
+    if (enabled === monitoringEnabled) return enabled;
+    queries.setMonitoring.run(Number(enabled));
+    monitoringEnabled = enabled;
+    if (!enabled) {
+      liveRooms.clear();
+      liveBattles.clear();
+      availability.clear();
+    }
+    return enabled;
+  }
+
+  function forgetBattleIfUnobserved(channelId) {
+    if (channelId && ![...liveRooms.values()].some(room => room?.channelId === channelId)) {
+      liveBattles.delete(channelId);
+    }
+  }
+
+  function setEnabled(roomId, enabled) {
+    if (!configuredIds.has(roomId)) return null;
+    if (enabled === !pausedRooms.has(roomId)) return enabled;
+    if (enabled) {
+      queries.resumeRoom.run(roomId);
+      pausedRooms.delete(roomId);
+    } else {
+      queries.pauseRoom.run(roomId);
+      pausedRooms.add(roomId);
+      const previous = liveRooms.get(roomId);
+      liveRooms.delete(roomId);
+      availability.delete(roomId);
+      forgetBattleIfUnobserved(previous?.channelId);
+    }
+    return enabled;
+  }
 
   function setRoom(event, previous, sessionId) {
     queries.setRoomStatus.run(event.roomId, event.anchor || previous?.anchor || '', sessionId, event.at);
     if (previous?.session_id != null && previous.session_id !== sessionId) {
       queries.endSession.run(event.at, previous.session_id, previous.session_id);
     }
+    return true;
   }
 
   function recordRoom(session, event, previous, bind) {
@@ -199,7 +305,7 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
     }
     queries.updateSession.run(JSON.stringify(participants), startedAt, session.id);
     queries.attachRoom.run(session.id, event.roomId, anchor);
-    if (bind) setRoom(event, previous, session.id);
+    return bind && setRoom(event, previous, session.id);
   }
 
   function addSession(event, kind, endedAt = null) {
@@ -220,14 +326,14 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
     if (event.at < (previous?.last_seen_at ?? -Infinity)) return;
     if (event.active === false) {
       if (!event.channelId || !previous?.channel_id || event.channelId === previous.channel_id) {
-        setRoom(event, previous, null);
+        return setRoom(event, previous, null);
       }
       return;
     }
     if (event.active !== true || !event.channelId) return;
     if (queries.historicalSession.get(event.channelId, event.at, event.at)) return;
     const session = queries.activeSession.get(event.channelId) ?? addSession(event, '普通连麦');
-    recordRoom(session, event, previous, true);
+    return recordRoom(session, event, previous, true);
   }
 
   function ingestRound(event, previous) {
@@ -242,17 +348,68 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
     const fresh = event.at >= (previous?.last_seen_at ?? -Infinity);
     if (!session && (!fresh || settlement)) session = addSession(event, mode, event.at);
     session ??= addSession(event, mode);
-    recordRoom(session, event, previous, fresh && !settlement && session.ended_at == null);
+    const observed = recordRoom(session, event, previous,
+      fresh && !settlement && existing?.settled_at == null && session.ended_at == null);
     const startedAt = existing?.started_at ?? event.startedAt ?? (settlement || event.ongoing ? null : event.at);
     const settledAt = existing?.settled_at ?? (settlement ? event.at : null);
     const scores = mergeScores(JSON.parse(existing?.scores ?? '[]'), settlement ? event.scores : undefined);
     queries.upsertRound.run(
       session.id, event.channelId, event.battleId, mode, startedAt, settledAt, event.at, JSON.stringify(scores),
     );
+    return { observed, playing: !settlement && settledAt == null };
+  }
+
+  function updateLive(event, observed, playing) {
+    const mode = event.mode === '比拼' ? '比拼' : 'PK';
+    const battle = liveBattles.get(event.channelId);
+    if ((event.type === 'settlement' && battle?.id === event.battleId && battle.mode === mode) ||
+        (event.finishedBattleId && battle?.id === event.finishedBattleId && battle.mode === 'PK')) {
+      battle.finished = true;
+    }
+    if (!observed) return;
+
+    const previous = liveRooms.get(event.roomId);
+    if (event.active === false) {
+      liveRooms.set(event.roomId, null);
+    } else {
+      setAvailability(event, true);
+      const sameChannel = previous?.channelId === event.channelId ? previous : undefined;
+      const peers = event.participants
+        ? sessionParticipants(event).filter(person => !isSourceAnchor(event, person))
+        : sameChannel?.peers ?? [];
+      const previousStart = sameChannel?.startedAt;
+      const startedAt = event.type === 'presence' && event.startedAt != null
+        ? Math.min(previousStart ?? event.startedAt, event.startedAt)
+        : previousStart;
+      liveRooms.set(event.roomId, { channelId: event.channelId, peers, startedAt });
+      if (playing) {
+        const orderAt = event.startedAt ?? event.at;
+        const sameBattle = battle?.id === event.battleId && battle.mode === mode;
+        if (!battle || (sameBattle ? !battle.finished : orderAt >= battle.orderAt)) {
+          liveBattles.set(event.channelId, {
+            id: event.battleId,
+            mode,
+            orderAt: sameBattle ? Math.min(battle.orderAt, orderAt) : orderAt,
+            startedAt: event.startedAt ?? (sameBattle ? battle.startedAt : null),
+            endsAt: asTime(event.endsAt) ?? (sameBattle ? battle.endsAt : null),
+          });
+        }
+      }
+    }
+    forgetBattleIfUnobserved(previous?.channelId);
+  }
+
+  function setAvailability(event, broadcasting) {
+    const previous = availability.get(event.roomId);
+    if (event.at < (previous?.at ?? -Infinity)) return;
+    if (broadcasting && previous?.broadcasting === false && liveRooms.get(event.roomId) === null) {
+      liveRooms.delete(event.roomId);
+    }
+    availability.set(event.roomId, { broadcasting, at: event.at });
   }
 
   function ingest(input) {
-    if (closed || !input || !['presence', 'battle', 'settlement'].includes(input.type)) return;
+    if (closed || !input || !['profile', 'presence', 'battle', 'settlement'].includes(input.type)) return;
     const event = {
       ...input,
       roomId: asId(input.roomId),
@@ -264,18 +421,29 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
       channelId: asId(input.channelId),
       battleId: asId(input.battleId),
     };
-    if (!event.roomId || event.at == null) return;
+    if (!event.roomId || event.at == null || !isEnabled(event.roomId)) return;
+    if (event.type === 'profile') {
+      if (event.anchor || event.anchorAvatarUrl) {
+        queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl ?? null, event.at);
+      }
+      if (typeof event.broadcasting === 'boolean') setAvailability(event, event.broadcasting);
+      return;
+    }
+    let result;
     db.exec('BEGIN IMMEDIATE');
     try {
       const previous = queries.roomStatus.get(event.roomId);
       event.anchor ||= previous?.anchor ?? '';
-      if (event.type === 'presence') ingestPresence(event, previous);
-      else ingestRound(event, previous);
+      result = event.type === 'presence' ? { observed: ingestPresence(event, previous) } : ingestRound(event, previous);
+      if (result?.observed && event.anchorAvatarUrl) {
+        queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl, event.at);
+      }
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
       throw error;
     }
+    updateLive(event, result?.observed, result?.playing);
   }
 
   async function publish(notification) {
@@ -302,7 +470,7 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
   }
 
   function flush() {
-    if (!topic || closed) return Promise.resolve();
+    if (!topic || closed || !monitoringEnabled) return Promise.resolve();
     let next;
     while (publications.size < MAX_CONCURRENT_NOTIFICATIONS && (next = queries.ready.get(Date.now()))) {
       if (queries.claim.run(next.session_id).changes === 0) continue;
@@ -313,7 +481,7 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
       publications.add(request);
     }
     return Promise.all(publications).then(() => {
-      if (!closed && queries.ready.get(Date.now())) return flush();
+      if (!closed && monitoringEnabled && queries.ready.get(Date.now())) return flush();
     });
   }
 
@@ -340,14 +508,41 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
     }));
   }
 
-  function listRooms() {
-    return queries.rooms.all().map((room) => ({
-      roomId: room.room_id,
-      anchor: room.anchor,
-      active: room.channel_id != null,
-      channelId: room.channel_id ?? null,
-      lastSeenAt: asIso(room.last_seen_at),
-    }));
+  function listRooms(now = douyinClock.now()) {
+    const savedRooms = new Map(queries.rooms.all().map(room => [room.room_id, room]));
+    const profiles = new Map(queries.profiles.all().map(profile => [profile.room_id, profile]));
+    const ids = configuredRooms ?? new Set([...savedRooms.keys(), ...profiles.keys()]);
+    return Array.from(ids, roomId => {
+      const saved = savedRooms.get(roomId);
+      const profile = profiles.get(roomId);
+      if (saved && !profile?.avatar_url && !historicalAvatars.has(roomId)) {
+        const avatar = readAvatar(queries.historicalAvatar.get(roomId)?.avatar_url);
+        if (avatar) historicalAvatars.set(roomId, avatar);
+      }
+      const broadcasting = availability.get(roomId)?.broadcasting;
+      const offline = broadcasting === false;
+      const current = offline ? null : liveRooms.get(roomId);
+      const battle = current && liveBattles.get(current.channelId);
+      const playing = battle && !battle.finished && (battle.endsAt == null || now <= battle.endsAt + 3000);
+      const startedAt = playing ? battle.startedAt : current?.startedAt;
+      const endsAt = playing ? battle.endsAt : null;
+      return {
+        roomId,
+        anchor: profile?.anchor || saved?.anchor || '',
+        avatarUrl: profile?.avatar_url ?? historicalAvatars.get(roomId) ?? null,
+        enabled: !pausedRooms.has(roomId),
+        active: offline || liveRooms.has(roomId) ? Boolean(current) : null,
+        offline,
+        live: broadcasting === true,
+        channelId: current?.channelId ?? null,
+        lastSeenAt: asIso(saved?.last_seen_at),
+        peers: current?.peers ?? [],
+        mode: playing ? battle.mode : null,
+        timer: endsAt != null
+          ? { direction: 'down', target: endsAt }
+          : startedAt != null ? { direction: 'up', target: startedAt } : null,
+      };
+    });
   }
 
   async function close() {
@@ -360,5 +555,8 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
     }
   }
 
-  return { ingest, flush, listSessions, listRooms, close };
+  return {
+    ingest, flush, listSessions, listRooms, isEnabled, setEnabled, isMonitoringEnabled, setMonitoringEnabled,
+    close, douyinClock,
+  };
 }
