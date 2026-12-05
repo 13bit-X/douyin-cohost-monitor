@@ -11,6 +11,11 @@ const HOST_ROSTER = '/webcast/linkmic/list/';
 const MESSAGE_FETCH = '/webcast/im/fetch/';
 const CHANNEL_HISTORY_MS = 10 * 60 * 1000;
 const PENDING_MS = 60 * 1000;
+const OFFLINE_RECHECK_MS = 5 * 60 * 1000;
+const OFFLINE_PROBE_WINDOW_MS = 20_000;
+const LIVE_SIGNAL_TIMEOUT_MS = 60_000;
+const ROSTER_REFRESH_MS = 5000;
+const ROSTER_RETRY_WINDOW_MS = 20_000;
 
 export function parseDouyinCookies(header) {
   const value = header?.trim().replace(/^cookie:\s*/i, '');
@@ -218,7 +223,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
   }
 
   function setDetails(next, at) {
-    if (!next) return;
+    if (!next || (nextOfflineProbeAt !== undefined && next.broadcasting === undefined)) return;
     const switched = details && details.liveRoomId !== next.liveRoomId;
     if (switched) {
       presence({ active: false, channelId: active }, at);
@@ -245,12 +250,21 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
         presence(delayed.ordinary, switched ? Math.max(delayed.at, at) : delayed.at);
       }
     }
+    if (next.offline) {
+      nextOfflineProbeAt = at + OFFLINE_RECHECK_MS;
+      closePage();
+    } else if (next.broadcasting) {
+      nextOfflineProbeAt = undefined;
+    }
   }
 
   function applyRoster(payload, query, at) {
     if (details?.liveRoomId === query.liveRoomId) {
       const snapshot = readHostRoster(payload, details, query, clock?.now(at) ?? at);
       if (snapshot) presence(snapshot, at);
+      if (snapshot?.active && active === query.channelId && at === lastPresenceAt) {
+        lastActiveRosterAt = at;
+      }
       return;
     }
     if (query.liveRoomId && query.channelId) {
@@ -260,6 +274,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
   }
 
   function processMessages(messages, at) {
+    if (messages.length) lastMessageAt = Math.max(lastMessageAt, at);
     for (const message of messages) {
       const ordinary = decodeLinkMessage(message);
       if (ordinary) {
@@ -281,12 +296,20 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
 
   let page;
   let opening;
-  let lastRoomSignal = 0;
+  let lastMessageAt = 0;
   let lastPushAt = 0;
-  let rosterRequest;
+  let lastActiveRosterAt = 0;
+  const rosterRequests = new Map();
   let nextRosterRefresh = 0;
   let disconnectedAt;
   let lastDiagnostic = 0;
+  let nextOfflineProbeAt;
+
+  function closePage() {
+    const previous = page;
+    page = undefined;
+    void previous?.close().catch(() => {});
+  }
 
   function diagnostic(stage, error, force = false) {
     const now = Date.now();
@@ -313,8 +336,9 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
         } else {
           const body = parseDouyinJson(await response.text());
           if (tab !== page || !watching()) return;
-          if (url.pathname === ROOM_DETAILS) setDetails(readRoomDetails(body), at);
-          else {
+          if (url.pathname === ROOM_DETAILS) {
+            setDetails(readRoomDetails(body), at);
+          } else {
             const query = {
               channelId: douyinId(url.searchParams.get('channel_id')),
               liveRoomId: douyinId(url.searchParams.get('room_id'))
@@ -322,11 +346,16 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
             applyRoster(body, query, at);
             if (url.origin === DOUYIN_ORIGIN && query.channelId && query.liveRoomId &&
                 Number(body?.status_code ?? 0) === 0 && Array.isArray(body?.data?.user)) {
-              rosterRequest = { url: url.href, ...query };
+              const key = query.liveRoomId + ':' + query.channelId;
+              const firstAt = rosterRequests.get(key)?.firstAt ?? at;
+              rosterRequests.delete(key);
+              rosterRequests.set(key, { url: url.href, ...query, firstAt });
+              if (rosterRequests.size > 8) rosterRequests.delete(rosterRequests.keys().next().value);
+            } else if (rosterRequests.has(query.liveRoomId + ':' + query.channelId)) {
+              nextRosterRefresh = Date.now() + 30_000;
             }
           }
         }
-        lastRoomSignal = Math.max(lastRoomSignal, at);
       } catch (error) {
         if (tab !== page || !watching()) return;
         if (url.pathname === HOST_ROSTER) nextRosterRefresh = Date.now() + 30_000;
@@ -341,11 +370,12 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
       disconnectedAt = undefined;
       socket.on('framereceived', ({ payload }) => {
         if (tab !== page || !watching() || typeof payload === 'string') return;
-        lastRoomSignal = Date.now();
-        lastPushAt = lastRoomSignal;
         disconnectedAt = undefined;
         try {
-          processMessages(decodeFrame(payload), lastRoomSignal);
+          const messages = decodeFrame(payload);
+          const at = Date.now();
+          if (messages.length) lastPushAt = at;
+          processMessages(messages, at);
         } catch (error) {
           diagnostic('解析推送失败', error);
         }
@@ -355,7 +385,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     tab.on('crash', () => { if (tab === page) disconnectedAt = Date.now() - 10_000; });
   }
 
-  async function open(context) {
+  async function open(context, reason) {
     const previous = page;
     const next = await context.newPage();
     if (!watching()) {
@@ -364,26 +394,35 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     }
     page = next;
     watchStartedAt = Date.now();
-    lastRoomSignal = watchStartedAt;
+    lastMessageAt = 0;
     lastPushAt = 0;
-    rosterRequest = undefined;
-    nextRosterRefresh = watchStartedAt + 5000;
+    lastActiveRosterAt = 0;
+    rosterRequests.clear();
+    nextRosterRefresh = watchStartedAt + ROSTER_REFRESH_MS;
     disconnectedAt = undefined;
     undecided.clear();
     attach(next);
     await previous?.close().catch(() => {});
     if (!watching()) return;
-    const response = await next.goto(roomUrl(roomId), { waitUntil: 'domcontentloaded', timeout: 18_000 });
-    if (!watching()) return;
+    const response = await next.goto(roomUrl(roomId), { waitUntil: 'domcontentloaded', timeout: 18_000 })
+      .catch(error => {
+        if (next === page) throw error;
+      });
+    if (next !== page || !watching()) return;
     if (!response?.ok()) throw new Error('网页返回 HTTP ' + (response?.status() ?? '?'));
-    logger.info('直播间 %s 免登录页面已打开', roomId);
+    logger.info('直播间 %s 采集页已打开（%s）', roomId, reason);
   }
 
   function refreshRoster(now) {
-    if (!active || rosterRequest?.channelId !== active || rosterRequest.liveRoomId !== details?.liveRoomId ||
-        now < nextRosterRefresh || now - lastPushAt < 8000) return;
-    nextRosterRefresh = now + 5000;
+    if (!details || details.offline || now < nextRosterRefresh || (active && now - lastPushAt < 8000)) return;
+    const rosterRequest = [...rosterRequests.values()].reverse().find(request =>
+      request.liveRoomId === details.liveRoomId && (active
+        ? request.channelId === active
+        : now - request.firstAt >= ROSTER_REFRESH_MS && now - request.firstAt < ROSTER_RETRY_WINDOW_MS));
+    if (!rosterRequest) return;
+    nextRosterRefresh = now + ROSTER_REFRESH_MS;
     const tab = page;
+    // A newly observed roster may list hosts that are still connecting.
     // Re-read only a roster URL the same guest tab has already fetched successfully.
     // The regular response handler reconciles its result with the monitored host and channel.
     void tab.evaluate(async endpoint => {
@@ -401,18 +440,30 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
   function check(context) {
     if (!watching()) return;
     const now = Date.now();
+    if (nextOfflineProbeAt !== undefined) {
+      if (opening) return opening;
+      if (page && (page.isClosed() || now - watchStartedAt >= OFFLINE_PROBE_WINDOW_MS)) closePage();
+      if (page || now < nextOfflineProbeAt) return;
+      nextOfflineProbeAt = now + OFFLINE_RECHECK_MS;
+    }
     for (const [key, entry] of pending) if (now - entry.at > PENDING_MS) pending.delete(key);
     for (const [key, entry] of verified) {
       if (active !== key && now - entry.at > CHANNEL_HISTORY_MS) verified.delete(key);
     }
-    const inactiveWithoutPush = !active && now - lastPushAt > 20_000 && now - watchStartedAt > 20_000;
-    const stale = now - lastRoomSignal > (details?.offline ? 20_000 : 50_000) ||
-      inactiveWithoutPush || now - watchStartedAt > 120_000;
-    if (!opening && (!page || page.isClosed() || stale || (disconnectedAt && now - disconnectedAt > 8000))) {
-      opening = open(context).catch(error => {
+    let reason;
+    if (!page || page.isClosed()) {
+      reason = nextOfflineProbeAt === undefined ? '启动或页面关闭' : '下播复查';
+    } else if (disconnectedAt && now - disconnectedAt > 8000) {
+      reason = '连接中断';
+    } else if (now - Math.max(watchStartedAt, lastMessageAt, lastActiveRosterAt) >= LIVE_SIGNAL_TIMEOUT_MS) {
+      reason = '直播消息和有效连麦名单超时';
+    }
+    if (!opening && reason) {
+      opening = open(context, reason).catch(error => {
         if (!watching()) return;
         diagnostic('打开直播间失败', error);
-        disconnectedAt = Date.now();
+        if (nextOfflineProbeAt !== undefined) closePage();
+        else disconnectedAt = Date.now();
       }).finally(() => { opening = undefined; });
     }
     if (!opening && page && !page.isClosed()) refreshRoster(now);
@@ -421,9 +472,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
 
   function dispose() {
     disposed = true;
-    const previous = page;
-    page = undefined;
-    void previous?.close().catch(() => {});
+    closePage();
   }
 
   return { check, dispose };

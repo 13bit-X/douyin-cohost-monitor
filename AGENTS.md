@@ -6,6 +6,8 @@
 
 ## 开发与测试
 
+本机运行的本项目实例均为开发环境。修改影响运行行为或页面后，直接将改动应用到当前开发实例（本机默认地址 `http://127.0.0.1:8080/`），按需重启服务，并验证实例已加载改动。沿用当前实例的端口、配置和数据目录，方便用户直接查看效果。
+
 引入构建、本地运行、代码检查或测试工具时，请记录具体命令及其运行条件。遵循项目已有的格式化和命名约定。监控测试使用模拟或脱敏数据。修改浏览器操作流程时，请记录 Edge 环境、验证步骤和实际结果。
 
 本地需要 Node.js 24。用 `npm ci` 安装依赖，用 `npx playwright install --only-shell chromium` 安装无头 Chromium，再用 `npm test` 跑合成测试。配置 `NTFY_TOPIC` 后用 `npm start` 本地运行。在 Windows PowerShell 中使用 `npm.cmd` 和 `npx.cmd`。容器部署需要 Docker Engine 和 Compose v2，配置后用 `docker compose up -d --build` 启动，配置详情见 `README.md`。
