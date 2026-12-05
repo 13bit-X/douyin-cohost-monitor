@@ -59,6 +59,15 @@ async function main() {
   let closing;
   let sending;
   let retry;
+  let historyCleanup;
+
+  function purgeHistory() {
+    try {
+      monitor.purgeRemovedRooms();
+    } catch (error) {
+      console.error('清理已删除主播的历史失败:', error.message);
+    }
+  }
 
   const flush = () => {
     if (sending || shutdown.signal.aborted) return;
@@ -71,6 +80,7 @@ async function main() {
     closing = (async () => {
       shutdown.abort();
       clearInterval(retry);
+      clearInterval(historyCleanup);
       const results = await Promise.allSettled([
         collector?.close(),
         listening ? new Promise(accept => server.close(accept)) : undefined,
@@ -88,6 +98,8 @@ async function main() {
   }
 
   try {
+    purgeHistory();
+    historyCleanup = setInterval(purgeHistory, 60_000);
     await new Promise((accept, reject) => {
       server.once('error', reject);
       server.listen(settings.port, settings.host, () => {

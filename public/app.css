@@ -233,7 +233,7 @@ h1 { margin: 0; color: var(--ink); font-size: clamp(1.85rem, 4vw, 2.65rem); lett
 .anchor-switch[aria-disabled="true"] { cursor: wait; opacity: .65; }
 .anchor-switch:disabled { cursor: wait; opacity: .65; }
 .anchor-switch-error { margin: -.5rem 0 0; color: #9d241b; font-size: .8rem; }
-.anchor-history {
+.anchor-history, .anchor-remove {
   background: transparent;
   border: 0;
   border-radius: .25rem;
@@ -241,9 +241,13 @@ h1 { margin: 0; color: var(--ink); font-size: clamp(1.85rem, 4vw, 2.65rem); lett
   padding: .3rem .15rem;
   font-size: .82rem;
   font-weight: 650;
-  margin-inline-start: auto;
 }
-.anchor-history:hover { text-decoration: underline; }
+.anchor-history { margin-inline-start: auto; }
+.anchor-remove { color: #9d241b; }
+.anchor-history:hover, .anchor-remove:hover { text-decoration: underline; }
+.button.button-danger { background: #9d241b; border-color: #9d241b; }
+.button.button-danger:hover { background: #801c15; }
+#remove-anchor-description { margin: 0; color: var(--muted); }
 .stats {
   margin: .85rem 0 1.25rem;
   display: grid;

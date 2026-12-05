@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { DOUYIN_AVATAR_DOMAINS } from './douyin-avatar.mjs';
 import { parseDouyinCookies } from './douyin.mjs';
 import { isRoomId, parseRoomInput } from './douyin-room.mjs';
+import { ROOM_HISTORY_RETENTION_DAYS } from './monitor.mjs';
 
 const assets = new Map([
   ['/', ['../public/index.html', 'text/html; charset=utf-8']],
@@ -49,12 +50,17 @@ function sessionQuery(params) {
   return { roomId, limit };
 }
 
-async function readJson(request, response, limit) {
+function allowSettingsRequest(request, response) {
   const source = request.headers['sec-fetch-site'];
   if (source && source !== 'same-origin' && source !== 'none') {
     sendJson(response, request.method, 403, { error: '请通过监控页提交设置' });
-    return;
+    return false;
   }
+  return true;
+}
+
+async function readJson(request, response, limit) {
+  if (!allowSettingsRequest(request, response)) return;
   if (request.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
     sendJson(response, request.method, 415, { error: '请使用 JSON 提交设置' });
     return;
@@ -193,6 +199,23 @@ export function createHistoryServer({
       const allMonitoring = url.pathname === '/api/monitoring';
       const monitoring = allMonitoring || roomMonitoring;
       const rooms = url.pathname === '/api/rooms';
+      const roomPath = /^\/api\/rooms\/([^/]+)$/.exec(url.pathname);
+      if (roomPath && method === 'DELETE') {
+        const roomId = roomPath[1];
+        if (!isRoomId(roomId)) {
+          sendJson(response, method, 400, { error: '直播间标识无效' });
+          return;
+        }
+        if (!allowSettingsRequest(request, response)) return;
+        const purgeAt = monitor.removeRoom(roomId);
+        if (!purgeAt) {
+          sendJson(response, method, 404, { error: '这个直播间未配置监控' });
+          return;
+        }
+        onMonitoringChanged?.();
+        sendJson(response, method, 200, { roomId, purgeAt });
+        return;
+      }
       if (rooms && method === 'POST') {
         await addRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom });
         return;
@@ -203,8 +226,8 @@ export function createHistoryServer({
         await updateMonitoring(request, response, saveEnabled, onMonitoringChanged);
         return;
       }
-      if (monitoring || (method !== 'GET' && method !== 'HEAD')) {
-        const allow = monitoring ? 'PUT' : rooms ? 'GET, HEAD, POST' : 'GET, HEAD';
+      if (roomPath || monitoring || (method !== 'GET' && method !== 'HEAD')) {
+        const allow = roomPath ? 'DELETE' : monitoring ? 'PUT' : rooms ? 'GET, HEAD, POST' : 'GET, HEAD';
         sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: allow });
         return;
       }
@@ -217,6 +240,7 @@ export function createHistoryServer({
         const sampledAt = monitor.douyinClock.now();
         sendJson(response, method, 200, {
           rooms: monitor.listRooms(sampledAt), sampledAt, monitoringEnabled: monitor.isMonitoringEnabled(),
+          removedHistoryRooms: monitor.listRemovedHistoryRooms(), historyRetentionDays: ROOM_HISTORY_RETENTION_DAYS,
         });
       } else if (url.pathname === '/api/sessions') {
         const query = sessionQuery(url.searchParams);

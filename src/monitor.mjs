@@ -5,6 +5,7 @@ const NTFY_URL = 'https://ntfy.sh/';
 const MAX_HISTORY_ROWS = 500;
 const MAX_CONCURRENT_NOTIFICATIONS = 3;
 const CLOCK_SAMPLE_MAX_AGE = 5 * 60_000;
+export const ROOM_HISTORY_RETENTION_DAYS = 30;
 
 const asId = (value) => value == null ? '' : String(value).trim();
 const asName = (value) => typeof value === 'string' ? value.trim() : '';
@@ -138,6 +139,11 @@ function createSchema(db) {
     CREATE TABLE IF NOT EXISTS added_rooms (
       room_id TEXT PRIMARY KEY
     );
+    CREATE TABLE IF NOT EXISTS removed_rooms (
+      room_id TEXT PRIMARY KEY,
+      purge_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS removed_rooms_due ON removed_rooms(purge_at) WHERE purge_at IS NOT NULL;
     CREATE TABLE IF NOT EXISTS room_owners (
       room_id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL
@@ -192,6 +198,28 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   const queries = {
     addedRooms: db.prepare('SELECT room_id FROM added_rooms ORDER BY rowid'),
     addRoom: db.prepare('INSERT OR IGNORE INTO added_rooms VALUES (?)'),
+    deleteAddedRoom: db.prepare('DELETE FROM added_rooms WHERE room_id = ?'),
+    removedRooms: db.prepare('SELECT room_id FROM removed_rooms'),
+    removeRoom: db.prepare('INSERT INTO removed_rooms VALUES (?, ?)'),
+    restoreRoom: db.prepare('DELETE FROM removed_rooms WHERE room_id = ?'),
+    dueRooms: db.prepare('SELECT room_id FROM removed_rooms WHERE purge_at <= ?'),
+    markPurged: db.prepare('UPDATE removed_rooms SET purge_at = NULL WHERE room_id = ?'),
+    removedHistoryRooms: db.prepare(`SELECT r.room_id AS roomId, COALESCE(NULLIF(p.anchor, ''), (
+        SELECT s.anchor FROM session_rooms s WHERE s.room_id = r.room_id AND s.anchor != ''
+        ORDER BY s.session_id DESC LIMIT 1
+      )) AS anchor
+      FROM removed_rooms r LEFT JOIN room_profiles p USING (room_id)
+      WHERE r.purge_at IS NOT NULL AND EXISTS (SELECT 1 FROM session_rooms s WHERE s.room_id = r.room_id)
+      ORDER BY r.purge_at DESC, r.room_id`),
+    deleteRoomHistory: db.prepare('DELETE FROM session_rooms WHERE room_id = ?'),
+    deleteRoomOwner: db.prepare('DELETE FROM room_owners WHERE room_id = ?'),
+    deleteRoomProfile: db.prepare('DELETE FROM room_profiles WHERE room_id = ?'),
+    deleteRoomStatus: db.prepare('DELETE FROM room_status WHERE room_id = ?'),
+    skipRoomNotifications: db.prepare(`UPDATE notifications SET status = 'skipped' WHERE status = 'pending'
+      AND session_id IN (SELECT r.session_id FROM session_rooms r WHERE r.room_id = ? AND NOT EXISTS (
+        SELECT 1 FROM session_rooms other LEFT JOIN removed_rooms removed ON removed.room_id = other.room_id
+        WHERE other.session_id = r.session_id AND other.room_id != r.room_id AND removed.room_id IS NULL
+      ))`),
     roomsByOwner: db.prepare('SELECT room_id FROM room_owners WHERE owner_id = ?'),
     setOwner: db.prepare(`INSERT INTO room_owners VALUES (?, ?)
       ON CONFLICT(room_id) DO UPDATE SET owner_id = excluded.owner_id WHERE owner_id != excluded.owner_id`),
@@ -255,18 +283,25 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   const historicalAvatars = new Map();
   const availability = new Map();
   const pausedRooms = new Set(queries.pausedRooms.all().map(room => room.room_id));
-  const configuredIds = new Set([...(configuredRooms ?? []), ...queries.addedRooms.all().map(room => room.room_id)]);
+  const removedIds = new Set(queries.removedRooms.all().map(room => room.room_id));
+  const configuredIds = new Set([...(configuredRooms ?? []), ...queries.addedRooms.all().map(room => room.room_id)]
+    .filter(id => !removedIds.has(id)));
   let monitoringEnabled = queries.monitoring.get()?.enabled !== 0;
   let closed = false;
 
   function addRoom({ roomId, anchor, ownerId, avatarUrl, broadcasting, pending }) {
-    const existing = configuredIds.has(roomId) ? roomId : ownerId && queries.roomsByOwner.all(ownerId)
-      .find(room => configuredIds.has(room.room_id))?.room_id;
-    roomId = existing || roomId;
     const at = Date.now();
+    purgeRemovedRooms(at);
+    const knownRooms = ownerId ? queries.roomsByOwner.all(ownerId) : [];
+    const existing = configuredIds.has(roomId) ? roomId : knownRooms
+      .find(room => configuredIds.has(room.room_id))?.room_id;
+    const removed = removedIds.has(roomId) ? roomId : knownRooms
+      .find(room => removedIds.has(room.room_id))?.room_id;
+    roomId = existing || removed || roomId;
     db.exec('BEGIN IMMEDIATE');
     try {
       if (!existing) queries.addRoom.run(roomId);
+      if (removedIds.has(roomId)) queries.restoreRoom.run(roomId);
       if (ownerId) queries.setOwner.run(roomId, ownerId);
       if (anchor) queries.setProfile.run(roomId, anchor, readAvatar(avatarUrl) ?? null, at);
       db.exec('COMMIT');
@@ -274,6 +309,7 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
       db.exec('ROLLBACK');
       throw error;
     }
+    removedIds.delete(roomId);
     configuredIds.add(roomId);
     if (!availability.has(roomId) && isEnabled(roomId) && typeof broadcasting === 'boolean') {
       setAvailability({ roomId, at }, broadcasting);
@@ -283,7 +319,61 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   }
 
   function isEnabled(roomId) {
-    return monitoringEnabled && !pausedRooms.has(roomId);
+    return monitoringEnabled && !pausedRooms.has(roomId) && !removedIds.has(roomId);
+  }
+
+  function removeRoom(roomId, at = Date.now()) {
+    if (!configuredIds.has(roomId)) return null;
+    const purgeAt = at + ROOM_HISTORY_RETENTION_DAYS * 86_400_000;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const previous = queries.roomStatus.get(roomId);
+      queries.removeRoom.run(roomId, purgeAt);
+      queries.deleteAddedRoom.run(roomId);
+      queries.resumeRoom.run(roomId);
+      queries.deleteRoomStatus.run(roomId);
+      if (previous?.session_id != null) queries.endSession.run(at, previous.session_id, previous.session_id);
+      queries.skipRoomNotifications.run(roomId);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    removedIds.add(roomId);
+    configuredIds.delete(roomId);
+    pausedRooms.delete(roomId);
+    historicalAvatars.delete(roomId);
+    const previous = liveRooms.get(roomId);
+    liveRooms.delete(roomId);
+    availability.delete(roomId);
+    forgetBattleIfUnobserved(previous?.channelId);
+    return asIso(purgeAt);
+  }
+
+  function purgeRemovedRooms(now = Date.now()) {
+    // An in-flight notification still holds its session ID, which SQLite can reuse after a delete.
+    if (publications.size) return;
+    const due = queries.dueRooms.all(now);
+    if (!due.length) return;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { room_id: roomId } of due) {
+        queries.deleteRoomHistory.run(roomId);
+        queries.deleteRoomOwner.run(roomId);
+        queries.deleteRoomProfile.run(roomId);
+        queries.markPurged.run(roomId);
+      }
+      const orphanedSessions = `SELECT id FROM sessions WHERE NOT EXISTS (
+        SELECT 1 FROM session_rooms WHERE session_id = sessions.id
+      )`;
+      db.exec(`DELETE FROM notifications WHERE session_id IN (${orphanedSessions});
+        DELETE FROM rounds WHERE session_id IN (${orphanedSessions});
+        DELETE FROM sessions WHERE id IN (${orphanedSessions});
+        COMMIT`);
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   function isMonitoringEnabled() {
@@ -549,7 +639,8 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   function listRooms(now = douyinClock.now()) {
     const savedRooms = new Map(queries.rooms.all().map(room => [room.room_id, room]));
     const profiles = new Map(queries.profiles.all().map(profile => [profile.room_id, profile]));
-    const ids = configuredRooms ? configuredIds : new Set([...configuredIds, ...savedRooms.keys(), ...profiles.keys()]);
+    const ids = configuredRooms ? configuredIds : new Set([...configuredIds, ...savedRooms.keys(), ...profiles.keys()]
+      .filter(id => !removedIds.has(id)));
     return Array.from(ids, roomId => {
       const saved = savedRooms.get(roomId);
       const profile = profiles.get(roomId);
@@ -595,6 +686,7 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
 
   return {
     ingest, flush, listSessions, listRooms, isEnabled, setEnabled, isMonitoringEnabled, setMonitoringEnabled,
-    addRoom, roomIds: () => configuredIds.values(), close, douyinClock,
+    addRoom, removeRoom, purgeRemovedRooms, listRemovedHistoryRooms: () => queries.removedHistoryRooms.all(),
+    roomIds: () => configuredIds.values(), close, douyinClock,
   };
 }

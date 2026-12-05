@@ -3,7 +3,7 @@ import { mkdtemp, readdir, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createMonitor } from '../src/monitor.mjs';
+import { createMonitor, ROOM_HISTORY_RETENTION_DAYS } from '../src/monitor.mjs';
 import { createHistoryServer } from '../src/history.mjs';
 
 const ORIGIN = 1_800_000_000_000;
@@ -27,6 +27,58 @@ function setup(t, extra = {}) {
   t.after(() => monitor.close());
   return { monitor, messages };
 }
+
+test('删除状态跨重启保留，重新添加取消清理，到期只移除该房间独有的历史', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-removed-room-test-'));
+  const open = () => createMonitor({ databasePath: join(dir, 'monitor.sqlite'), rooms: ['1001', '1002'] });
+  let monitor = open();
+  t.after(async () => {
+    await monitor.close();
+    for (const filename of await readdir(dir)) await unlink(join(dir, filename));
+    await rmdir(dir);
+  });
+
+  const now = Date.now();
+  monitor.ingest(event('profile', { anchorId: '301', at: now - 30 }));
+  monitor.ingest(event('battle', { battleId: '3001', at: now - 20 }));
+  monitor.ingest(event('presence', { active: true, channelId: '2002', at: now - 10 }));
+  monitor.ingest(event('presence', { roomId: '1002', active: true, channelId: '2002', at: now - 10 }));
+  monitor.setEnabled('1001', false);
+  const due = now + ROOM_HISTORY_RETENTION_DAYS * 86_400_000;
+  assert.equal(Date.parse(monitor.removeRoom('1001', now)), due);
+  assert.equal(monitor.removeRoom('1001', now + 1), null);
+  monitor.ingest(event('presence', { active: true, channelId: '2003', at: now + 1 }));
+  await monitor.close();
+
+  monitor = open();
+  assert.deepEqual([...monitor.roomIds()], ['1002']);
+  assert.equal(monitor.isEnabled('1001'), false);
+  assert.deepEqual(monitor.listRemovedHistoryRooms().map(room => ({ ...room })), [{ roomId: '1001', anchor: '合成主播甲' }]);
+  monitor.purgeRemovedRooms(due - 1);
+  assert.equal(monitor.listSessions({ roomId: '1001' }).length, 2);
+
+  assert.equal(monitor.addRoom({ roomId: '1003', ownerId: '301' }).roomId, '1001');
+  assert.equal(monitor.isEnabled('1001'), true);
+  monitor.purgeRemovedRooms(due);
+  assert.equal(monitor.listSessions({ roomId: '1001' }).length, 2);
+
+  monitor.removeRoom('1001', now + 1);
+  monitor.purgeRemovedRooms(due + 1);
+  assert.deepEqual(monitor.listRemovedHistoryRooms(), []);
+  assert.deepEqual(monitor.listSessions({ roomId: '1001' }), []);
+  const [shared] = monitor.listSessions();
+  assert.equal(shared.channelId, '2002');
+  assert.deepEqual(shared.rooms.map(room => room.roomId), ['1002']);
+  assert.equal(shared.endedAt, null);
+
+  await monitor.close();
+  monitor = open();
+  assert.deepEqual([...monitor.roomIds()], ['1002']);
+  assert.equal(monitor.isEnabled('1001'), false);
+  monitor.addRoom({ roomId: '1001', ownerId: '301' });
+  assert.equal(monitor.isEnabled('1001'), true);
+  assert.deepEqual(monitor.listSessions({ roomId: '1001' }), []);
+});
 
 test('同一主播连麦从两个房间观察到时共享历史和首条通知', async (t) => {
   const { monitor, messages } = setup(t, { ntfyToken: 'synthetic-token' });

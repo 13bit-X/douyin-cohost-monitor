@@ -24,6 +24,12 @@ const cookieSubmit = document.querySelector('#cookie-submit');
 const cookiePath = './api/settings/douyin-cookie';
 const monitoringSwitch = document.querySelector('#monitoring-switch');
 const monitoringError = document.querySelector('#monitoring-error');
+const removeDialog = document.querySelector('#remove-anchor-dialog');
+const removeForm = document.querySelector('#remove-anchor-form');
+const removeDescription = document.querySelector('#remove-anchor-description');
+const removeCancel = document.querySelector('#remove-anchor-cancel');
+const removeSubmit = document.querySelector('#remove-anchor-submit');
+const removeError = document.querySelector('#remove-anchor-error');
 const status = document.querySelector('#status');
 const anchorList = document.querySelector('#anchor-list');
 const sessionList = document.querySelector('#session-list');
@@ -55,6 +61,7 @@ let timerClock;
 let anchorRooms = [];
 let monitoringEnabled;
 let monitoringPending = false;
+let historyRetentionDays;
 let cookieConfigured;
 let cookieRead;
 const monitoringRequests = new Set();
@@ -260,18 +267,18 @@ function sessionCard(session, open) {
   return details;
 }
 
-function renderRooms(rooms) {
-  const options = rooms.map(room => [room.roomId, roomLabel(room)]);
+function renderRooms(rooms, removedRooms) {
+  const options = [
+    ...rooms.map(room => [room.roomId, roomLabel(room)]),
+    ...removedRooms.map(room => [room.roomId, roomLabel(room) + '（已删除）']),
+  ];
   const key = JSON.stringify(options);
   if (renderedRoomOptions === key) return;
   renderedRoomOptions = key;
   const selected = roomFilter.value;
   roomFilter.replaceChildren(new Option('全部直播间', ''));
   for (const [id, text] of options) roomFilter.add(new Option(text, id));
-  if (selected && !options.some(([id]) => id === selected)) {
-    roomFilter.add(new Option('直播间 ' + selected, selected));
-  }
-  roomFilter.value = selected;
+  if (options.some(([id]) => id === selected)) roomFilter.value = selected;
 }
 
 function anchorCard(room) {
@@ -345,7 +352,13 @@ function anchorCard(room) {
   history.dataset.roomId = room.roomId;
   history.dataset.anchorControl = 'history';
   history.setAttribute('aria-label', '查看' + roomLabel(room) + '的连麦历史');
-  footer.append(monitor, history);
+  const remove = element('button', 'anchor-remove', '删除');
+  remove.type = 'button';
+  remove.dataset.roomId = room.roomId;
+  remove.dataset.anchorControl = 'remove';
+  remove.setAttribute('aria-label', '删除' + roomLabel(room) + '的监控');
+  remove.setAttribute('aria-haspopup', 'dialog');
+  footer.append(monitor, history, remove);
   card.append(footer);
   if (monitoringErrors.has(room.roomId)) {
     const error = element('p', 'anchor-switch-error', '监控设置保存失败，请重试。');
@@ -438,6 +451,43 @@ async function toggleMonitoring(roomId) {
   }
   void load();
 }
+
+function openRemoveDialog(roomId) {
+  const room = anchorRooms.find(entry => entry.roomId === roomId);
+  if (!room) return;
+  removeForm.dataset.roomId = roomId;
+  removeDescription.textContent = `删除「${roomLabel(room)}」后会立即停止监控。历史保留 ${historyRetentionDays} 天，期间重新添加可保留原有记录。`;
+  removeError.textContent = '';
+  removeDialog.showModal();
+}
+
+removeCancel.addEventListener('click', () => removeDialog.close());
+removeDialog.addEventListener('cancel', event => {
+  if (removeSubmit.disabled) event.preventDefault();
+});
+removeForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (removeSubmit.disabled) return;
+  const { roomId } = removeForm.dataset;
+  removeSubmit.disabled = removeCancel.disabled = true;
+  removeError.textContent = '';
+  try {
+    const response = await fetch(new URL('./api/rooms/' + encodeURIComponent(roomId), import.meta.url), {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok && response.status !== 404) throw new Error('HTTP ' + response.status);
+    removeDialog.close();
+    monitoringErrors.delete(roomId);
+    renderAnchors(anchorRooms.filter(room => room.roomId !== roomId));
+    document.querySelector('#add-anchor').focus({ preventScroll: true });
+    void load();
+  } catch {
+    removeError.textContent = '删除失败，请重试。';
+  } finally {
+    removeSubmit.disabled = removeCancel.disabled = false;
+  }
+});
 
 function updateTimers() {
   if (!timerClock) return;
@@ -538,17 +588,23 @@ async function load({ queryChanged = false, automatic = false } = {}) {
   if (roomFilter.value) params.set('roomId', roomFilter.value);
 
   try {
-    const [{ rooms, sampledAt, receivedAt, monitoringEnabled: masterEnabled }, { sessions }] = await Promise.all([
+    const [roomData, { sessions }] = await Promise.all([
       getJson('./api/rooms', signal).then(data => ({ ...data, receivedAt: performance.now() })),
       getJson('./api/sessions?' + params, signal),
     ]);
     if (currentRequest !== request) return;
+    const { rooms, removedHistoryRooms, sampledAt, receivedAt, monitoringEnabled: masterEnabled } = roomData;
+    historyRetentionDays = roomData.historyRetentionDays;
     monitoringEnabled = masterEnabled !== false;
     renderMonitoringSwitch();
-    renderRooms(rooms);
+    renderRooms(rooms, removedHistoryRooms);
     renderAnchors(rooms);
     if (Number.isFinite(sampledAt)) timerClock = { sampledAt, receivedAt };
     updateTimers();
+    if (roomFilter.value !== (params.get('roomId') ?? '')) {
+      void load({ queryChanged: true });
+      return;
+    }
     renderSessions(sessions);
     status.classList.remove('status-error');
     status.textContent = '更新于 ' + clock.format(new Date());
@@ -658,6 +714,10 @@ anchorList.addEventListener('click', event => {
   const { roomId, anchorControl } = control.dataset;
   if (anchorControl === 'monitoring') {
     void toggleMonitoring(roomId);
+    return;
+  }
+  if (anchorControl === 'remove') {
+    openRemoveDialog(roomId);
     return;
   }
   if (roomFilter.value !== roomId) {

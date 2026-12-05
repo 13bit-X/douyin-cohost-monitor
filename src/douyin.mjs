@@ -605,13 +605,15 @@ export async function observeDouyin({
     function check() {
       if (closing || signal?.aborted) return [];
       const opening = [];
-      for (const roomId of typeof roomIds === 'function' ? roomIds() : roomIds) {
+      const knownRooms = typeof roomIds === 'function' ? roomIds() : roomIds;
+      const enabled = new Set([...knownRooms].filter(canWatch));
+      for (const [roomId, observer] of rooms) {
+        if (enabled.has(roomId)) continue;
+        observer.dispose();
+        rooms.delete(roomId);
+      }
+      for (const roomId of enabled) {
         let observer = rooms.get(roomId);
-        if (!canWatch(roomId)) {
-          observer?.dispose();
-          rooms.delete(roomId);
-          continue;
-        }
         if (!observer) {
           observer = createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isEnabled: canWatch });
           rooms.set(roomId, observer);
