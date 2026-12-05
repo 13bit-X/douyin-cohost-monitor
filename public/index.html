@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>抖音连麦监控</title>
+    <link rel="stylesheet" href="./app.css">
+    <script type="module" src="./app.mjs"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="layout site-header-inner">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span>抖音连麦监控</div>
+        <span class="timezone">北京时间 UTC+8</span>
+      </div>
+    </header>
+    <main class="layout page">
+      <div class="page-title">
+        <div>
+          <h1>连麦历史</h1>
+          <p>查看主播之间的连麦和逐轮结算分数。</p>
+        </div>
+        <button id="refresh" class="button" type="button">刷新记录</button>
+      </div>
+      <dl class="stats" aria-label="当前列表概况">
+        <div><dt>本页连麦</dt><dd id="total-sessions">—</dd></div>
+        <div><dt>进行中</dt><dd id="active-sessions">—</dd></div>
+        <div><dt>已结算轮次</dt><dd id="settled-rounds">—</dd></div>
+      </dl>
+      <section class="history" aria-label="连麦记录">
+        <div class="toolbar">
+          <label>直播间<select id="room-filter"><option value="">全部直播间</option></select></label>
+          <label>显示条数<select id="limit-filter"><option value="25">25 条</option><option value="50" selected>50 条</option><option value="100">100 条</option><option value="200">200 条</option></select></label>
+          <p class="status" id="status" role="status">正在加载记录…</p>
+        </div>
+        <div id="session-list" class="session-list" aria-busy="true"></div>
+        <noscript><p class="empty">请启用 JavaScript 以查看连麦历史。</p></noscript>
+      </section>
+    </main>
+  </body>
+</html>

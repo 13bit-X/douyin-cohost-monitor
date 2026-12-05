@@ -1,0 +1,115 @@
+import { mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createMonitor } from './monitor.mjs';
+import { createHistoryServer } from './history.mjs';
+import { observeDouyin } from './douyin.mjs';
+
+const defaults = '926248861661,812195156626,114687942812';
+
+function config(env, dryRun) {
+  const rooms = [...new Set((env.DOUYIN_ROOMS || defaults).trim().split(/[\s,]+/).map(entry => {
+    const id = /^(?:https:\/\/live\.douyin\.com\/)?(\d{5,24})\/?$/.exec(entry)?.[1];
+    if (!id) throw new Error('DOYIN_ROOMS 必须使用直播间数字 ID 或 live.douyin.com 直播链接');
+    return id;
+  }))];
+  const ntfyTopic = dryRun ? 'local-preview' : env.NTFY_TOPIC?.trim();
+  if (!ntfyTopic || !/^[a-zA-Z0-9_-]{1,64}$/.test(ntfyTopic)) {
+    throw new Error('请设置有效的 NTFY_TOPIC（1 至 64 个字母、数字、下划线或连字符）');
+  }
+  const port = Number(env.PORT || 8080);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 无效');
+  const directory = resolve(env.DATA_DIR || 'data', ...(dryRun ? ['preview'] : []));
+  mkdirSync(directory, { recursive: true });
+  return {
+    rooms, ntfyTopic, ntfyToken: dryRun ? undefined : env.NTFY_TOKEN?.trim(), port,
+    host: dryRun ? '127.0.0.1' : env.HOST?.trim() || '0.0.0.0',
+    databasePath: resolve(directory, 'history.sqlite3'), executablePath: env.CHROMIUM_EXECUTABLE_PATH
+  };
+}
+
+async function main() {
+  const dryRun = process.argv.includes('--dry-run');
+  const settings = config(process.env, dryRun);
+  const monitor = createMonitor({
+    ...settings,
+    ...(dryRun ? {
+      async fetchImpl(_url, request) {
+        console.info('本地预览模拟通知：%s', JSON.parse(request.body).title);
+        return Response.json({ id: 'local-preview' });
+      }
+    } : {})
+  });
+  const server = createHistoryServer({ monitor });
+  const shutdown = new AbortController();
+  let browser;
+  let listening = false;
+  let closing;
+  let sending;
+  let retry;
+
+  const flush = () => {
+    if (sending || shutdown.signal.aborted) return;
+    sending = Promise.resolve().then(() => monitor.flush())
+      .catch(error => console.error('通知处理失败:', error.message))
+      .finally(() => { sending = undefined; });
+  };
+  function close() {
+    if (closing) return closing;
+    closing = (async () => {
+      shutdown.abort();
+      clearInterval(retry);
+      const results = await Promise.allSettled([
+        browser?.close(),
+        listening ? new Promise(accept => server.close(accept)) : undefined,
+        sending
+      ]);
+      for (const result of results) {
+        if (result.status === 'rejected') console.error('关闭服务失败:', result.reason.message);
+      }
+      await monitor.close();
+    })();
+    return closing;
+  }
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => { close().catch(error => console.error(error.message)); });
+  }
+
+  try {
+    await new Promise((accept, reject) => {
+      server.once('error', reject);
+      server.listen(settings.port, settings.host, () => {
+        server.off('error', reject);
+        listening = true;
+        accept();
+      });
+    });
+    retry = setInterval(flush, 1000);
+    flush();
+    browser = await observeDouyin({
+      roomIds: settings.rooms,
+      executablePath: settings.executablePath,
+      signal: shutdown.signal,
+      onFatal(error) {
+        console.error(error.message);
+        process.exitCode = 1;
+        close().catch(failure => console.error(failure.message));
+      },
+      ingest(event) {
+        if (shutdown.signal.aborted) return;
+        monitor.ingest(event);
+        flush();
+      }
+    });
+    if (shutdown.signal.aborted) return;
+    if (dryRun) console.info('本地预览已启用，ntfy 通知使用模拟响应。');
+    console.info('监控 %d 个抖音直播间，历史网页端口 %d', settings.rooms.length, settings.port);
+  } catch (error) {
+    await close();
+    if (error.name !== 'AbortError') throw error;
+  }
+}
+
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

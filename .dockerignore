@@ -1,0 +1,10 @@
+.git
+node_modules
+.npm-cache
+.playwright-browsers
+.playwright-mcp
+data
+.env*
+docs
+test
+*.log

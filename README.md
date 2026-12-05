@@ -1,0 +1,62 @@
+# 抖音连麦监控
+
+免登录监控主播之间的跨直播间连麦。从普通连麦或 PK 开始时发送一条 ntfy 通知，同一场转为 PK 或继续下一轮时将新事件写入历史。启动后首次看到已经在进行的连麦时，通知会标明「连麦已在进行」。
+
+默认同时监控 `926248861661`、`812195156626`、`114687942812`。浏览器历史页可以按直播间查看连麦和逐轮 PK 结算。比分缺失显示「未获取」，实际零分显示 `0`。
+
+## 容器运行
+
+需要 Docker Engine、Compose v2，以及可访问抖音直播、`ntfy.sh` 和镜像构建依赖的网络。
+
+在仓库根目录建立 `.env`，将 `NTFY_TOPIC` 改为自己已订阅的 ntfy.sh 主题。可为匿名主题选择随机名称。若主题需要认证，再设置有发布权限的 `NTFY_TOKEN`。
+
+```dotenv
+NTFY_TOPIC=replace-with-your-random-topic
+HISTORY_PORT=8080
+# NTFY_TOKEN=tk_your_publish_token
+# DOYIN_ROOMS=926248861661,812195156626,114687942812
+```
+
+```bash
+docker compose up -d --build
+docker compose logs -f monitor
+```
+
+历史页地址为 `http://宿主机IP:8080/`。SQLite 历史和推送状态保存在 Compose 的 `monitor-data` 卷。用新的容器挂载同一个卷即可保留数据。服务进程的健康检查路径是 `/healthz`，各房间最近观测状态可在历史页查看。
+
+反代运行在同一台宿主机时，可在 `.env` 里设置 `PUBLISH_ADDRESS=127.0.0.1`，然后让反代将 HTTPS 域名转给 `http://127.0.0.1:8080`。反代与容器宿主机分开部署时，反代使用可达的宿主机局域网 IP。公网入口可在反代配置访问认证。如果用路径前缀，保留入口末尾的 `/`，并在转发给应用前剥离前缀。
+
+如需单独构建镜像、稍后用其他方式启动：
+
+```bash
+docker build -t douyin-cohost-monitor:local .
+```
+
+## 本地开发
+
+需要 Node.js 24、npm 和 Chromium。Linux 上安装 Chromium 时可用 `npx playwright install --with-deps --only-shell chromium` 补齐系统依赖。Windows PowerShell 可运行：
+
+```powershell
+npm.cmd ci
+npx.cmd playwright install --only-shell chromium
+npm.cmd test
+npm.cmd run preview
+```
+
+打开 [本地历史页](http://127.0.0.1:8080/)。预览会访问公开直播间，使用模拟 ntfy 和独立的 `data/preview/history.sqlite3`，只监听本机。按 `Ctrl+C` 停止。端口占用时可先设置 `$env:PORT = '8081'`。
+
+本地发送真实通知时，`npm start` 会读取仓库根目录的 `.env`。若只需要从当前电脑打开网页，可限制监听地址：
+
+```powershell
+$env:HOST = '127.0.0.1'
+npm.cmd start
+```
+
+本地数据库在 `data/history.sqlite3`，可通过 `DATA_DIR` 指定其他目录。`PORT` 默认 `8080`。可选的 `CHROMIUM_EXECUTABLE_PATH` 用来指定其他已安装的 Chromium 程序。
+
+## 实现与验收
+
+- `src/main.mjs` 启动服务，`src/douyin.mjs` 监听浏览器收到的公开直播信号，`src/douyin-snapshot.mjs` 与 `src/protocol.mjs` 分别解析名单和实时消息。
+- `src/monitor.mjs` 管理连麦状态、SQLite 与推送。`src/history.mjs` 提供历史网页和 API，前端在 `public/`。
+- `test/` 使用合成数据覆盖跨房主播判断、观众互动排除、通知去重、重启与逐轮结算。实测结果在 [免登录直播间检测实测](docs/anonymous-live-validation.md)。
+- 直播数据来自访客网页观察。普通连麦的开始时刻与 ntfy 客户端接收时间还需对照真实样本验收 10 秒目标。当前识别已知 PK 结算，「比拼」作为独立模式的结算信号仍待验证。

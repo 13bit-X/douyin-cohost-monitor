@@ -1,0 +1,312 @@
+import { chromium } from 'playwright';
+import { decodeBattle, decodeFrame, decodeLinkMessage, decodeResponse } from './protocol.mjs';
+import { douyinId, parseDouyinJson, readHostRoster, readRoomDetails, timestampMs } from './douyin-snapshot.mjs';
+
+const DOUYIN_ORIGIN = 'https://live.douyin.com';
+const ROOM_DETAILS = '/webcast/room/web/enter/';
+const HOST_ROSTER = '/webcast/linkmic/list/';
+const MESSAGE_FETCH = '/webcast/im/fetch/';
+const CHANNEL_HISTORY_MS = 10 * 60 * 1000;
+const PENDING_MS = 60 * 1000;
+
+function firstParty(url) {
+  return (url.protocol === 'https:' || url.protocol === 'wss:') &&
+    (url.hostname === 'douyin.com' || url.hostname.endsWith('.douyin.com'));
+}
+
+function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
+  let details;
+  let active;
+  let lastPresenceAt = 0;
+  let watchStartedAt;
+  const verified = new Map();
+  const pending = new Map();
+  let settlementSequence = 0;
+  const undecided = new Map();
+  const pendingPresence = new Map();
+
+  function publish(event) {
+    const participants = event.participants?.map(({ id, name, roomId: publicId, liveRoomId }) => ({
+      id, name, roomId: publicId ?? roomIdByLiveId.get(liveRoomId)
+    }));
+    ingest({ ...event, roomId, anchor: details?.name, participants });
+  }
+
+  function processRound(round, at) {
+    const hostSession = verified.get(round.channelId);
+    const roundAt = timestampMs(round.at, at) ?? at;
+    const matchesRoom = !round.sourceRoomId || round.sourceRoomId === details?.liveRoomId;
+    if (matchesRoom && hostSession && (round.type === 'settlement' || active === round.channelId)) {
+      publish({
+        ...round, at: round.type === 'battle' ? Math.max(roundAt, lastPresenceAt) : roundAt,
+        participants: hostSession.participants,
+        ongoing: round.startedAt ? round.startedAt < watchStartedAt : hostSession.ongoing
+      });
+    } else {
+      const key = [round.sourceRoomId, round.type, round.channelId, round.battleId,
+        round.type === 'settlement' ? ++settlementSequence : ''].join(':');
+      pending.set(key, { round, at });
+      if (pending.size > 40) pending.delete(pending.keys().next().value);
+    }
+  }
+
+  function presence(snapshot, at) {
+    if (at < lastPresenceAt) return;
+    if (!snapshot.active) {
+      if (active && snapshot.channelId && active !== snapshot.channelId) return;
+      lastPresenceAt = at;
+      active = undefined;
+      publish({ type: 'presence', active: false, channelId: snapshot.channelId, at });
+      return;
+    }
+    const participants = snapshot.participants;
+    const own = participants.find(person => person.liveRoomId === details?.liveRoomId &&
+      person.id === details?.ownerId);
+    if (!own || !participants.some(person => person.liveRoomId && person.liveRoomId !== own.liveRoomId)) return;
+    const { channelId } = snapshot;
+    const ongoing = snapshot.startedAt
+      ? snapshot.startedAt < watchStartedAt
+      : active === channelId ? verified.get(channelId).ongoing : lastPresenceAt === 0;
+    lastPresenceAt = at;
+    active = channelId;
+    verified.set(channelId, { participants, ongoing, at });
+
+    const waiting = [...pending.entries()].filter(([, { round }]) =>
+      round.channelId === channelId && (!round.sourceRoomId || round.sourceRoomId === details.liveRoomId));
+    for (const [key, entry] of waiting) {
+      pending.delete(key);
+      if (entry.round.type === 'battle') processRound(entry.round, entry.at);
+    }
+    if (snapshot.battle) processRound(snapshot.battle, at);
+    publish({ type: 'presence', active: true, channelId, at, participants, ongoing, startedAt: snapshot.startedAt });
+    for (const [, entry] of waiting) {
+      if (entry.round.type === 'settlement') processRound(entry.round, entry.at);
+    }
+  }
+
+  function setDetails(next, at) {
+    if (!next) return;
+    const switched = details && details.liveRoomId !== next.liveRoomId;
+    if (switched) {
+      presence({ active: false, channelId: active }, at);
+      verified.clear();
+      for (const [key, { round }] of pending) {
+        if (round.sourceRoomId !== next.liveRoomId) pending.delete(key);
+      }
+    }
+    details = next;
+    roomIdByLiveId.set(details.liveRoomId, roomId);
+    if (next.offline || next.channelIds?.length === 0) {
+      presence({ active: false, channelId: active }, at);
+    }
+    for (const [key, entry] of undecided) {
+      if (entry.query.liveRoomId !== details.liveRoomId) continue;
+      undecided.delete(key);
+      applyRoster(entry.payload, entry.query, switched ? Math.max(entry.at, at) : entry.at);
+    }
+    const delayed = pendingPresence.get(details.liveRoomId);
+    if (delayed) {
+      pendingPresence.delete(details.liveRoomId);
+      if (delayed.ordinary.active || delayed.ordinary.channelId === active) {
+        presence(delayed.ordinary, switched ? Math.max(delayed.at, at) : delayed.at);
+      }
+    }
+  }
+
+  function applyRoster(payload, query, at) {
+    if (details?.liveRoomId === query.liveRoomId) {
+      const snapshot = readHostRoster(payload, details, query, at);
+      if (snapshot) presence(snapshot, at);
+      return;
+    }
+    if (query.liveRoomId && query.channelId) {
+      undecided.set(query.liveRoomId + ':' + query.channelId, { payload, query, at });
+      if (undecided.size > 5) undecided.delete(undecided.keys().next().value);
+    }
+  }
+
+  function processMessages(messages, at) {
+    for (const message of messages) {
+      const ordinary = decodeLinkMessage(message);
+      if (ordinary) {
+        const eventAt = timestampMs(ordinary.at, at) ?? at;
+        if (ordinary.sourceRoomId === details?.liveRoomId) {
+          if (ordinary.active || ordinary.channelId === active) presence(ordinary, eventAt);
+        } else {
+          const last = pendingPresence.get(ordinary.sourceRoomId);
+          if (!last || eventAt >= last.at) {
+            pendingPresence.set(ordinary.sourceRoomId, { ordinary, at: eventAt });
+            if (pendingPresence.size > 5) pendingPresence.delete(pendingPresence.keys().next().value);
+          }
+        }
+      }
+      const round = decodeBattle(message);
+      if (round) processRound(round, at);
+    }
+  }
+
+  let page;
+  let opening;
+  let lastRoomSignal = 0;
+  let lastPushAt = 0;
+  let rosterRequest;
+  let nextRosterRefresh = 0;
+  let disconnectedAt;
+  let lastDiagnostic = 0;
+
+  function diagnostic(stage, error, force = false) {
+    const now = Date.now();
+    if (!force && now - lastDiagnostic < 30_000) return;
+    lastDiagnostic = now;
+    logger.warn('直播间 %s %s: %s', roomId, stage, error.message);
+  }
+
+  function attach(tab) {
+    tab.on('response', async response => {
+      if (tab !== page || !response.ok()) return;
+      const url = new URL(response.url());
+      if (!firstParty(url) || ![ROOM_DETAILS, HOST_ROSTER, MESSAGE_FETCH].includes(url.pathname)) return;
+      const at = Date.now();
+      try {
+        if (url.pathname === MESSAGE_FETCH) {
+          const body = await response.body();
+          if (tab !== page) return;
+          processMessages(decodeResponse(body), at);
+        } else {
+          const body = parseDouyinJson(await response.text());
+          if (tab !== page) return;
+          if (url.pathname === ROOM_DETAILS) setDetails(readRoomDetails(body), at);
+          else {
+            const query = {
+              channelId: douyinId(url.searchParams.get('channel_id')),
+              liveRoomId: douyinId(url.searchParams.get('room_id'))
+            };
+            applyRoster(body, query, at);
+            if (url.origin === DOUYIN_ORIGIN && query.channelId && query.liveRoomId &&
+                Number(body?.status_code ?? 0) === 0 && Array.isArray(body?.data?.user)) {
+              rosterRequest = { url: url.href, ...query };
+            }
+          }
+        }
+        lastRoomSignal = Math.max(lastRoomSignal, at);
+      } catch (error) {
+        if (url.pathname === HOST_ROSTER && tab === page) nextRosterRefresh = Date.now() + 30_000;
+        diagnostic('读取直播数据失败', error);
+      }
+    });
+
+    tab.on('websocket', socket => {
+      const url = new URL(socket.url());
+      if (!firstParty(url) || !url.pathname.startsWith('/webcast/im/push/')) return;
+      disconnectedAt = undefined;
+      socket.on('framereceived', ({ payload }) => {
+        if (tab !== page || typeof payload === 'string') return;
+        lastRoomSignal = Date.now();
+        lastPushAt = lastRoomSignal;
+        disconnectedAt = undefined;
+        try {
+          processMessages(decodeFrame(payload), lastRoomSignal);
+        } catch (error) {
+          diagnostic('解析推送失败', error);
+        }
+      });
+      socket.on('close', () => { if (tab === page) disconnectedAt = Date.now(); });
+    });
+    tab.on('crash', () => { if (tab === page) disconnectedAt = Date.now() - 10_000; });
+  }
+
+  async function open(context) {
+    const previous = page;
+    const next = await context.newPage();
+    page = next;
+    watchStartedAt = Date.now();
+    lastRoomSignal = watchStartedAt;
+    lastPushAt = 0;
+    rosterRequest = undefined;
+    nextRosterRefresh = watchStartedAt + 5000;
+    disconnectedAt = undefined;
+    undecided.clear();
+    attach(next);
+    await previous?.close().catch(() => {});
+    const response = await next.goto(DOUYIN_ORIGIN + '/' + roomId, { waitUntil: 'domcontentloaded', timeout: 18_000 });
+    if (!response?.ok()) throw new Error('网页返回 HTTP ' + (response?.status() ?? '?'));
+    logger.info('直播间 %s 免登录页面已打开', roomId);
+  }
+
+  function refreshRoster(now) {
+    if (!active || rosterRequest?.channelId !== active || rosterRequest.liveRoomId !== details?.liveRoomId ||
+        now < nextRosterRefresh || now - lastPushAt < 8000) return;
+    nextRosterRefresh = now + 5000;
+    const tab = page;
+    // Re-read only a roster URL the same guest tab has already fetched successfully.
+    // The regular response handler reconciles its result with the monitored host and channel.
+    void tab.evaluate(async endpoint => {
+      const response = await fetch(endpoint, {
+        cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(4000)
+      });
+      return response.ok;
+    }, rosterRequest.url).then(ok => {
+      if (!ok && tab === page) nextRosterRefresh = Date.now() + 30_000;
+    }).catch(() => {
+      if (tab === page) nextRosterRefresh = Date.now() + 30_000;
+    });
+  }
+
+  function check(context) {
+    const now = Date.now();
+    for (const [key, entry] of pending) if (now - entry.at > PENDING_MS) pending.delete(key);
+    for (const [key, entry] of verified) {
+      if (active !== key && now - entry.at > CHANNEL_HISTORY_MS) verified.delete(key);
+    }
+    const inactiveWithoutPush = !active && now - lastPushAt > 20_000 && now - watchStartedAt > 20_000;
+    const stale = now - lastRoomSignal > (details?.offline ? 20_000 : 50_000) ||
+      inactiveWithoutPush || now - watchStartedAt > 120_000;
+    if (!opening && (!page || page.isClosed() || stale || (disconnectedAt && now - disconnectedAt > 8000))) {
+      opening = open(context).catch(error => {
+        diagnostic('打开直播间失败', error);
+        disconnectedAt = Date.now();
+      }).finally(() => { opening = undefined; });
+    }
+    if (!opening && page && !page.isClosed()) refreshRoster(now);
+    return opening;
+  }
+
+  return { check };
+}
+
+export async function observeDouyin({ roomIds, executablePath, ingest, signal, onFatal, logger = console }) {
+  signal?.throwIfAborted();
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath,
+    args: ['--mute-audio', '--disable-background-timer-throttling', '--disable-renderer-backgrounding']
+  });
+  let timer;
+  let closing;
+  function close() {
+    if (closing) return closing;
+    clearInterval(timer);
+    signal?.removeEventListener('abort', stopOnAbort);
+    closing = browser.close();
+    return closing;
+  }
+  function stopOnAbort() { close().catch(error => logger.warn(error.message)); }
+  signal?.addEventListener('abort', stopOnAbort, { once: true });
+  browser.on('disconnected', () => { if (!closing) onFatal?.(new Error('Chromium 已断开')); });
+  try {
+    signal?.throwIfAborted();
+    const context = await browser.newContext({
+      locale: 'zh-CN', timezoneId: 'Asia/Shanghai', viewport: { width: 1280, height: 720 }
+    });
+    const roomIdByLiveId = new Map();
+    const rooms = roomIds.map(roomId => createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }));
+    const check = () => rooms.map(room => room.check(context));
+    await Promise.all(check());
+    signal?.throwIfAborted();
+    timer = setInterval(check, 5000);
+    return { close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
