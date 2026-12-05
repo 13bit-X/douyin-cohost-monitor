@@ -5,11 +5,14 @@ import { parseDouyinCookies } from './douyin.mjs';
 import { isRoomId, parseRoomInput } from './douyin-room.mjs';
 import { RoomVerificationError } from './douyin-room-verification.mjs';
 import { ROOM_HISTORY_RETENTION_DAYS } from './monitor.mjs';
+import { NotificationSettingsError } from './notification-settings.mjs';
 
 const assets = new Map([
   ['/', ['../public/index.html', 'text/html; charset=utf-8']],
   ['/app.css', ['../public/app.css', 'text/css; charset=utf-8']],
   ['/app.mjs', ['../public/app.mjs', 'text/javascript; charset=utf-8']],
+  ['/settings/notifications', ['../public/notification-settings.html', 'text/html; charset=utf-8']],
+  ['/notification-settings.mjs', ['../public/notification-settings.mjs', 'text/javascript; charset=utf-8']],
   ['/douyin-avatar.mjs', ['./douyin-avatar.mjs', 'text/javascript; charset=utf-8']],
   ['/douyin-room.mjs', ['./douyin-room.mjs', 'text/javascript; charset=utf-8']],
 ]);
@@ -48,7 +51,13 @@ function sessionQuery(params) {
   if (!/^\d+$/.test(rawLimit) || !Number.isInteger(limit) || limit < 1 || limit > 200) {
     return { error: '每页记录数应介于 1 和 200 之间' };
   }
-  return { roomId, limit };
+  const cursor = params.get('before');
+  if (cursor === null) return { roomId, limit };
+  const match = /^(-?\d{1,16}):([1-9]\d{0,15})$/.exec(cursor);
+  const at = Number(match?.[1]);
+  const id = Number(match?.[2]);
+  if (!Number.isSafeInteger(at) || !Number.isSafeInteger(id)) return { error: '分页位置无效' };
+  return { roomId, limit, before: { at, id } };
 }
 
 function allowSettingsRequest(request, response) {
@@ -134,7 +143,7 @@ async function addRoom(request, response, { monitor, logger, onMonitoringChanged
 }
 
 export function createHistoryServer({
-  monitor, logger = console, onMonitoringChanged, resolveRoom, cookieSettings, replaceCookies,
+  monitor, logger = console, onMonitoringChanged, resolveRoom, cookieSettings, replaceCookies, notificationSettings,
 }) {
   const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => [
     route,
@@ -193,6 +202,23 @@ export function createHistoryServer({
     }
 
     try {
+      if (url.pathname === '/api/settings/notifications' && notificationSettings) {
+        if (method === 'PUT') {
+          const body = await readJson(request, response, 16_384);
+          if (!body) return;
+          try {
+            sendJson(response, method, 200, notificationSettings.save(body.value));
+          } catch (error) {
+            if (!(error instanceof NotificationSettingsError)) throw error;
+            sendJson(response, method, 400, { error: error.message });
+          }
+        } else if (method === 'GET' || method === 'HEAD') {
+          sendJson(response, method, 200, notificationSettings.status());
+        } else {
+          sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: 'GET, HEAD, PUT' });
+        }
+        return;
+      }
       if (url.pathname === '/api/settings/douyin-cookie' && cookieSettings) {
         if (method === 'PUT') await updateCookie(request, response);
         else if (method === 'GET' || method === 'HEAD') sendJson(response, method, 200, cookieSettings.status());
@@ -253,7 +279,15 @@ export function createHistoryServer({
         if (query.error) {
           sendJson(response, method, 400, { error: query.error });
         } else {
-          sendJson(response, method, 200, { sessions: monitor.listSessions(query), limit: query.limit });
+          const { limit } = query;
+          const sessions = monitor.listSessions({ ...query, limit: limit + 1 });
+          let nextCursor = null;
+          if (sessions.length > limit) {
+            sessions.pop();
+            const last = sessions.at(-1);
+            nextCursor = Date.parse(last.firstSeenAt) + ':' + last.id;
+          }
+          sendJson(response, method, 200, { sessions, limit, nextCursor });
         }
       } else {
         sendJson(response, method, 404, { error: '页面不存在' });

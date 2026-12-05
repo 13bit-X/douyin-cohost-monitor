@@ -3,6 +3,10 @@ import { isRoomId, roomUrl } from './douyin-room.mjs';
 
 const roomFilter = document.querySelector('#room-filter');
 const limitFilter = document.querySelector('#limit-filter');
+const pagination = document.querySelector('#history-pagination');
+const previousPage = document.querySelector('#history-prev');
+const nextPage = document.querySelector('#history-next');
+const pageLabel = document.querySelector('#history-page');
 const refreshButton = document.querySelector('#refresh');
 const addAnchorButton = document.querySelector('#add-anchor');
 const anchorDialog = document.querySelector('#anchor-dialog');
@@ -49,6 +53,7 @@ const clock = new Intl.DateTimeFormat('zh-CN', {
   timeStyle: 'medium',
   hourCycle: 'h23',
 });
+const scoreFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 20 });
 const notificationLabels = {
   pending: '待发送', sending: '发送中', sent: '已发送', failed: '发送失败',
   unknown: '待确认', skipped: '未发送',
@@ -56,6 +61,8 @@ const notificationLabels = {
 
 let currentRequest;
 let renderedSessions;
+let pageCursors = [''];
+let nextCursor;
 let renderedRoomOptions;
 let renderedAnchors;
 let timerClock;
@@ -175,7 +182,7 @@ function showPeople(session) {
       avatarUrl: person.avatarUrl,
     });
   }
-  return { host, peers };
+  return { host, peers, primary, hostPerson };
 }
 
 function fact(container, label, content) {
@@ -188,7 +195,111 @@ function fact(container, label, content) {
   container.append(item);
 }
 
-function roundCard(round, index, endedAt, participants) {
+function compareScores(left, right) {
+  const a = typeof left === 'string' ? BigInt(left) : left;
+  const b = typeof right === 'string' ? BigInt(right) : right;
+  if (a > b) return 1;
+  if (a < b) return -1;
+  return 0;
+}
+
+function scoreList(entries, participants, { grouped = false, ranked = false } = {}) {
+  const list = element(ranked ? 'ol' : 'ul', 'scores');
+  let previousScore;
+  let rank = 0;
+  for (const [position, [index, score]] of entries.entries()) {
+    const person = personForScore(participants, score);
+    const nickname = score.name || person?.name;
+    const name = nickname || '参与方 ' + (index + 1);
+    const missing = score.score == null;
+    const value = missing ? '未获取' : scoreFormat.format(score.score);
+    const showTeamScore = !grouped && score.teamScore != null;
+    const summary = showTeamScore ? value + ' · 队伍 ' + scoreFormat.format(score.teamScore) : value;
+    const item = element('li', 'score');
+    const personLabel = element('span', 'score-person');
+    if (ranked) {
+      if (!missing && (previousScore == null || compareScores(previousScore, score.score) !== 0)) rank = position + 1;
+      if (!missing) previousScore = score.score;
+      personLabel.append(element('span', 'score-rank', missing ? '' : rank + '.'));
+    }
+    personLabel.append(nickname ? personName(name, person?.avatarUrl) : element('span', '', name));
+    item.append(personLabel, element('span', missing && !showTeamScore ? 'score-value score-value-missing' : 'score-value', summary));
+    list.append(item);
+  }
+  return list;
+}
+
+function roundScores(scores, participants, host) {
+  const teams = new Map();
+  const unassigned = [];
+  for (const entry of scores.entries()) {
+    const [, score] = entry;
+    if (score.team == null) {
+      unassigned.push(entry);
+      continue;
+    }
+    if (!teams.has(score.team)) teams.set(score.team, []);
+    teams.get(score.team).push(entry);
+  }
+  if (!teams.size) {
+    unassigned.sort(([, a], [, b]) => {
+      if (a.score == null) return b.score == null ? 0 : 1;
+      return b.score == null ? -1 : compareScores(b.score, a.score);
+    });
+    return scoreList(unassigned, participants, { ranked: true });
+  }
+
+  const identified = scores.find(score => host.id && score.id === host.id);
+  const byName = uniquePersonByName(scores, host.name);
+  const hostScore = identified ?? (byName && (!host.id || !byName.id) ? byName : undefined);
+  const hostTeam = hostScore?.team;
+  const orderedTeams = Array.from(teams, ([team, entries]) => {
+    const totals = entries.map(([, score]) => score.teamScore).filter(total => total != null);
+    const [total] = totals;
+    const conflict = totals.some(other => compareScores(total, other) !== 0);
+    return { team, entries, total, conflict };
+  }).sort((a, b) => Number(b.team === hostTeam) - Number(a.team === hostTeam)
+    || String(a.team).localeCompare(String(b.team), 'zh-CN', { numeric: true }));
+
+  let winningTotal;
+  let tied = false;
+  if (!unassigned.length && orderedTeams.length > 1 && orderedTeams.every(team => team.total != null && !team.conflict)) {
+    winningTotal = orderedTeams.reduce((best, { total }) => compareScores(total, best) > 0 ? total : best, orderedTeams[0].total);
+    tied = orderedTeams.filter(({ total }) => compareScores(total, winningTotal) === 0).length > 1;
+  }
+
+  const groups = element('div', 'score-groups');
+  for (const [index, { team, entries, total, conflict }] of orderedTeams.entries()) {
+    const group = element('section', 'score-team');
+    const header = element('div', 'score-team-header');
+    const heading = element('h4', '', '队伍 ' + (hostTeam == null ? team : index + 1));
+    if (winningTotal != null) {
+      const won = compareScores(total, winningTotal) === 0;
+      const label = won ? (tied ? '平' : '胜') : '负';
+      const outcome = element('span', 'score-outcome', label);
+      outcome.dataset.result = label;
+      heading.append(' ', outcome);
+    }
+    header.append(heading);
+    const tally = element('span', 'score-team-total');
+    const confirmed = !conflict && total != null;
+    const value = confirmed ? scoreFormat.format(total) : conflict ? '待确认' : '未获取';
+    tally.append('总分 ', element('strong', confirmed ? 'score-value' : 'score-value score-value-missing', value));
+    header.append(tally);
+    group.append(header, scoreList(entries, participants, { grouped: true }));
+    groups.append(group);
+  }
+  if (unassigned.length) {
+    const group = element('section', 'score-team score-team-unassigned');
+    const header = element('div', 'score-team-header');
+    header.append(element('h4', '', '队伍未识别'));
+    group.append(header, scoreList(unassigned, participants));
+    groups.append(group);
+  }
+  return groups;
+}
+
+function roundCard(round, index, endedAt, participants, host) {
   const card = element('li', 'round-card');
   card.append(element('h3', '', '第 ' + (index + 1) + ' 轮 · ' + round.mode));
   const timing = element('p', 'round-meta');
@@ -204,28 +315,12 @@ function roundCard(round, index, endedAt, participants) {
     return card;
   }
 
-  const scores = element('ul', 'scores');
-  for (const [scoreIndex, score] of round.scores.entries()) {
-    const item = element('li', 'score');
-    const person = personForScore(participants, score);
-    const nickname = score.name || person?.name;
-    const name = nickname || (score.team != null ? '队伍 ' + score.team : '参与方 ' + (scoreIndex + 1));
-    const label = nickname && score.team != null ? name + ' · 队伍 ' + score.team : name;
-    const missing = score.score == null;
-    const value = missing ? '未获取' : String(score.score);
-    const summary = score.teamScore == null ? value : value + ' · 队伍 ' + score.teamScore;
-    item.append(
-      nickname ? personName(label, person?.avatarUrl) : element('span', '', label),
-      element('span', missing && score.teamScore == null ? 'score-value score-value-missing' : 'score-value', summary),
-    );
-    scores.append(item);
-  }
-  card.append(scores);
+  card.append(roundScores(round.scores, participants, host));
   return card;
 }
 
 function sessionCard(session, open) {
-  const { host, peers } = showPeople(session);
+  const { host, peers, primary, hostPerson } = showPeople(session);
   const details = element('details', 'session');
   details.dataset.sessionId = session.id;
   details.open = open;
@@ -261,7 +356,9 @@ function sessionCard(session, open) {
 
   if (session.rounds.length) {
     const rounds = element('ol', 'round-list');
-    session.rounds.forEach((round, index) => rounds.append(roundCard(round, index, session.endedAt, session.participants)));
+    const hostIdentity = { id: hostPerson?.id, name: hostPerson?.name || primary?.anchor };
+    session.rounds.forEach((round, index) =>
+      rounds.append(roundCard(round, index, session.endedAt, session.participants, hostIdentity)));
     detail.append(element('h2', 'round-heading', '逐轮结算'), rounds);
   }
   details.append(summary, detail);
@@ -505,8 +602,16 @@ function updateTimers() {
   }
 }
 
+function renderPagination(loading = false) {
+  pagination.hidden = pageCursors.length === 1 && !nextCursor;
+  previousPage.disabled = loading || pageCursors.length === 1;
+  nextPage.disabled = loading || !nextCursor;
+  const label = '第 ' + pageCursors.length + ' 页';
+  if (pageLabel.textContent !== label) pageLabel.textContent = label;
+}
+
 function renderSessions(sessions) {
-  const key = JSON.stringify([roomFilter.value, sessions]);
+  const key = JSON.stringify([roomFilter.value, pageCursors.length, sessions]);
   if (renderedSessions === key) return;
   renderedSessions = key;
 
@@ -516,9 +621,9 @@ function renderSessions(sessions) {
     (sum, session) => sum + session.rounds.filter(round => round.settledAt).length, 0,
   );
   if (!sessions.length) {
-    sessionList.replaceChildren(element(
-      'p', 'empty', roomFilter.value ? '这个直播间暂无连麦记录。' : '暂无连麦记录。检测到连麦后会自动更新。',
-    ));
+    const message = pageCursors.length > 1 ? '本页暂无连麦记录。'
+      : roomFilter.value ? '这个直播间暂无连麦记录。' : '暂无连麦记录。检测到连麦后会自动更新。';
+    sessionList.replaceChildren(element('p', 'empty', message));
     return;
   }
 
@@ -572,13 +677,15 @@ async function saveCookie(cookie) {
   }
 }
 
-async function load({ queryChanged = false, automatic = false } = {}) {
+async function load({ queryChanged = false, automatic = false, cursors = queryChanged ? [''] : pageCursors } = {}) {
   currentRequest?.abort();
   const request = new AbortController();
   currentRequest = request;
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
   status.setAttribute('aria-live', automatic ? 'off' : 'polite');
   if (queryChanged) {
+    pageCursors = cursors;
+    nextCursor = null;
     renderedSessions = undefined;
     sessionList.replaceChildren();
     total.textContent = active.textContent = settled.textContent = '—';
@@ -587,11 +694,15 @@ async function load({ queryChanged = false, automatic = false } = {}) {
   anchorList.setAttribute('aria-busy', 'true');
   sessionList.setAttribute('aria-busy', 'true');
   refreshButton.disabled = true;
+  renderPagination(true);
   const params = new URLSearchParams({ limit: limitFilter.value });
   if (roomFilter.value) params.set('roomId', roomFilter.value);
+  const before = cursors.at(-1);
+  if (before) params.set('before', before);
+  let pageLoadFailed = false;
 
   try {
-    const [roomData, { sessions }] = await Promise.all([
+    const [roomData, sessionData] = await Promise.all([
       getJson('./api/rooms', signal).then(data => ({ ...data, receivedAt: performance.now() })),
       getJson('./api/sessions?' + params, signal),
     ]);
@@ -609,11 +720,14 @@ async function load({ queryChanged = false, automatic = false } = {}) {
       void load({ queryChanged: true });
       return;
     }
-    renderSessions(sessions);
+    pageCursors = cursors;
+    nextCursor = sessionData.nextCursor;
+    renderSessions(sessionData.sessions);
     status.classList.remove('status-error');
     status.textContent = '更新于 ' + clock.format(new Date());
   } catch (error) {
     if (currentRequest !== request || error.name === 'AbortError') return;
+    pageLoadFailed = cursors !== pageCursors;
     status.classList.add('status-error');
     status.textContent = renderedAnchors !== undefined
       ? '刷新失败，主播卡片显示上次读取的状态。'
@@ -623,6 +737,8 @@ async function load({ queryChanged = false, automatic = false } = {}) {
       anchorList.setAttribute('aria-busy', 'false');
       sessionList.setAttribute('aria-busy', 'false');
       refreshButton.disabled = false;
+      renderPagination();
+      if (pageLoadFailed) pageLabel.textContent += ' · 加载失败';
     }
   }
 }
@@ -732,6 +848,8 @@ anchorList.addEventListener('click', event => {
 });
 roomFilter.addEventListener('change', () => { void load({ queryChanged: true }); });
 limitFilter.addEventListener('change', () => { void load({ queryChanged: true }); });
+previousPage.addEventListener('click', () => { void load({ cursors: pageCursors.slice(0, -1) }); });
+nextPage.addEventListener('click', () => { void load({ cursors: [...pageCursors, nextCursor] }); });
 setInterval(updateTimers, 250);
 setInterval(() => {
   if (document.visibilityState === 'visible' && !refreshButton.disabled) void load({ automatic: true });

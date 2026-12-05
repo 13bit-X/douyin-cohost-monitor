@@ -1,7 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readAvatar } from './douyin-avatar.mjs';
 
-const NTFY_URL = 'https://ntfy.sh/';
 const MAX_HISTORY_ROWS = 500;
 const MAX_CONCURRENT_NOTIFICATIONS = 3;
 const CLOCK_SAMPLE_MAX_AGE = 5 * 60_000;
@@ -189,9 +188,10 @@ function createSchema(db) {
   `);
 }
 
-export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic, ntfyToken, fetchImpl = fetch, logger = console }) {
-  const topic = asId(ntfyTopic);
-  if (topic && !/^[a-zA-Z0-9_-]{1,64}$/.test(topic)) throw new Error('NTFY_TOPIC 格式无效');
+export function createMonitor({
+  databasePath, rooms: configuredRooms, getNotificationSettings = () => ({ enabled: false }),
+  fetchImpl = fetch, logger = console,
+}) {
   const db = new DatabaseSync(databasePath);
   const douyinClock = createDouyinClock();
   createSchema(db);
@@ -266,7 +266,7 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
     histories: db.prepare(`SELECT s.*, n.status AS notification_status FROM sessions s
       JOIN notifications n ON n.session_id = s.id WHERE (? = '' OR EXISTS (
         SELECT 1 FROM session_rooms r WHERE r.session_id = s.id AND r.room_id = ?
-      )) ORDER BY first_seen_at DESC, s.id DESC LIMIT ?`),
+      )) AND (s.first_seen_at, s.id) < (?, ?) ORDER BY s.first_seen_at DESC, s.id DESC LIMIT ?`),
     historyRooms: db.prepare('SELECT room_id AS roomId, anchor FROM session_rooms WHERE session_id = ? ORDER BY room_id'),
     historyRounds: db.prepare(`SELECT * FROM rounds WHERE session_id = ?
       ORDER BY COALESCE(started_at, first_seen_at), first_seen_at, battle_id`),
@@ -440,12 +440,12 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
     const session = queries.addSession.get(event.channelId, kind, startedAt, event.at, endedAt);
     const title = event.ongoing ? '连麦已在进行' : `${kind}开始`;
     const payload = JSON.stringify({
-      topic,
       title,
       message: notificationMessage(event, kind),
       click: `https://live.douyin.com/${encodeURIComponent(event.roomId)}`,
     });
-    queries.enqueue.run(session.id, topic && endedAt == null ? 'pending' : 'skipped', payload, Date.now());
+    const status = getNotificationSettings().enabled && endedAt == null ? 'pending' : 'skipped';
+    queries.enqueue.run(session.id, status, payload, Date.now());
     return session;
   }
 
@@ -574,12 +574,12 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
     updateLive(event, result?.observed, result?.playing);
   }
 
-  async function publish(notification) {
+  async function publish(notification, { serverUrl, topic, token }) {
     const headers = { 'Content-Type': 'application/json' };
-    if (ntfyToken) headers.Authorization = `Bearer ${ntfyToken}`;
+    if (token) headers.Authorization = `Bearer ${token}`;
     try {
-      const response = await fetchImpl(NTFY_URL, {
-        method: 'POST', headers, body: notification.payload,
+      const response = await fetchImpl(serverUrl, {
+        method: 'POST', headers, body: JSON.stringify({ ...JSON.parse(notification.payload), topic }),
         redirect: 'error', signal: AbortSignal.timeout(5000),
       });
       if (response.body) void response.body.cancel().catch(() => {});
@@ -598,12 +598,13 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
   }
 
   function flush() {
-    if (!topic || closed || !monitoringEnabled) return Promise.resolve();
+    const settings = getNotificationSettings();
+    if (!settings.enabled || closed || !monitoringEnabled) return Promise.resolve();
     let next;
     while (publications.size < MAX_CONCURRENT_NOTIFICATIONS && (next = queries.ready.get(Date.now()))) {
       if (queries.claim.run(next.session_id).changes === 0) continue;
       const { session_id: sessionId } = next;
-      const request = publish(next).then((result) => {
+      const request = publish(next, settings).then((result) => {
         queries.finish.run(result.status, result.at, sessionId);
       }).finally(() => { publications.delete(request); });
       publications.add(request);
@@ -613,10 +614,10 @@ export function createMonitor({ databasePath, rooms: configuredRooms, ntfyTopic,
     });
   }
 
-  function listSessions({ roomId, limit } = {}) {
+  function listSessions({ roomId, limit, before } = {}) {
     const id = asId(roomId);
     const size = Math.max(1, Math.min(MAX_HISTORY_ROWS, Number.parseInt(limit, 10) || 100));
-    return queries.histories.all(id, id, size).map((session) => ({
+    return queries.histories.all(id, id, before?.at ?? Number.MAX_SAFE_INTEGER, before?.id ?? 0, size).map((session) => ({
       id: session.id,
       channelId: session.channel_id,
       kind: session.kind,

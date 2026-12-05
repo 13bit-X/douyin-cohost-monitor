@@ -61,6 +61,7 @@ h1 { margin: 0; color: var(--ink); font-size: clamp(1.85rem, 4vw, 2.65rem); lett
 
 .button:hover { background: #0b5647; }
 .button:disabled { cursor: wait; opacity: .65; }
+a.button { display: inline-flex; align-items: center; text-decoration: none; }
 .button-secondary { color: var(--ink); background: var(--paper); border-color: #b5c3cd; }
 .button-secondary:hover { background: #edf1f6; }
 .anchor-dialog {
@@ -88,6 +89,19 @@ h1 { margin: 0; color: var(--ink); font-size: clamp(1.85rem, 4vw, 2.65rem); lett
 .cookie-status { margin: 0 0 .25rem; color: var(--muted); font-size: .875rem; }
 .cookie-form-actions { flex-wrap: wrap; }
 .cookie-clear { margin-inline-end: auto; }
+.settings-form {
+  max-width: 36rem;
+  margin-top: 1rem;
+  padding: 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: .85rem;
+  background: var(--paper);
+}
+.settings-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.settings-form fieldset:disabled { opacity: .7; }
+.settings-form .settings-checkbox:not([hidden]) { display: flex; align-items: center; gap: .45rem; }
+.settings-checkbox input { min-height: auto; margin: 0; accent-color: var(--accent); }
+.settings-form .status { margin-bottom: 0; }
 .anchor-add-result { margin: .5rem 0 0; color: var(--accent); font-size: .875rem; }
 .anchor-add-result:empty, .anchor-form .monitoring-error:empty { margin: 0; }
 .anchor-form .monitoring-error:empty { position: absolute; }
@@ -261,6 +275,9 @@ h1 { margin: 0; color: var(--ink); font-size: clamp(1.85rem, 4vw, 2.65rem); lett
 .history { margin-top: 1.75rem; padding: clamp(.7rem, 2.5vw, 1.35rem); }
 .history > h2 { margin: 0; color: var(--ink); font-size: 1.25rem; }
 .toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: .7rem .85rem; margin-bottom: .95rem; }
+.history-pagination:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-inline-start: auto; }
+.history-pagination span { color: var(--muted); font-size: .81rem; font-variant-numeric: tabular-nums; }
+.history-pagination button:disabled { cursor: default; }
 .toolbar label { display: flex; flex-direction: column; flex: 0 1 auto; gap: .3rem; min-width: 0; font-size: .81rem; color: var(--muted); font-weight: 600; }
 .toolbar select {
   min-height: 2.4rem;
@@ -341,15 +358,63 @@ a.person-text:hover { color: var(--accent); }
 .session-facts dt { color: var(--muted); font-size: .76rem; margin-bottom: .2rem; }
 .session-facts dd { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; margin: 0; overflow-wrap: anywhere; }
 .round-heading { font-size: .95rem; margin: 1.3rem 0 .6rem; }
-.round-list { display: grid; gap: .65rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); list-style: none; padding: 0; margin: 0; }
-.round-card { background: #f6f9fc; border: 1px solid var(--line); border-radius: .6rem; padding: .75rem; }
+.round-list {
+  --round-gap: .65rem;
+  display: grid;
+  gap: var(--round-gap);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(14rem, calc((100% - 2 * var(--round-gap)) / 3))), 1fr));
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.round-card { max-inline-size: 22rem; background: #f6f9fc; border: 1px solid var(--line); border-radius: .6rem; padding: .75rem; }
 .round-card h3 { font-size: .9rem; margin: 0 0 .4rem; }
 .round-meta, .round-note { color: var(--muted); margin: 0; font-size: .8rem; line-height: 1.5; }
 .scores { display: grid; gap: .25rem; margin: .65rem 0 0; padding: 0; list-style: none; }
 .score { display: flex; justify-content: space-between; gap: .5rem; padding-block: .28rem; border-top: 1px solid var(--line); font-size: .85rem; }
 .score > span:first-child { overflow-wrap: anywhere; }
-.score-value { color: var(--accent); font-weight: 750; font-variant-numeric: tabular-nums; text-align: right; }
+.score-person { display: flex; align-items: center; gap: .35rem; min-width: 0; }
+.score-rank { flex: none; min-width: 2ch; color: var(--muted); font-size: .78rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.score-value { min-width: 0; color: var(--accent); font-weight: 750; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
 .score-value-missing { color: var(--muted); font-weight: 500; }
+.score-groups { display: grid; gap: .55rem; margin-top: .7rem; }
+.score-team {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  background: var(--paper);
+}
+.score-team-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .15rem .5rem;
+  padding: .38rem .55rem;
+  border-bottom: 1px solid var(--line);
+  border-radius: .5rem .5rem 0 0;
+  color: #23594b;
+  background: #eaf5f0;
+}
+.score-team:nth-child(even):not(.score-team-unassigned) .score-team-header { color: #315278; background: #eef3fa; }
+.score-team-unassigned .score-team-header { color: var(--muted); background: #f3f6fa; }
+.score-team-header h4 { margin: 0; font-size: .78rem; overflow-wrap: anywhere; }
+.score-outcome {
+  display: inline-block;
+  padding: .06rem .32rem;
+  border-radius: .3rem;
+  color: #49586a;
+  background: #e4eaf0;
+  font-size: .7rem;
+}
+.score-outcome[data-result="胜"] { color: #18593e; background: #cfebdb; }
+.score-outcome[data-result="负"] { color: #8c2e37; background: #f8e0e2; }
+.score-team-total { margin-inline-start: auto; font-size: .73rem; text-align: right; overflow-wrap: anywhere; }
+.score-team-total strong { margin-inline-start: .2rem; font-size: .9rem; }
+.score-team-total strong:not(.score-value-missing) { color: inherit; }
+.score-team .scores { gap: 0; margin: 0; padding-inline: .55rem; }
+.score-team .score { align-items: center; min-height: 2.05rem; }
+.score-team .score:first-child { border-top: 0; }
 
 @media (max-width: 48rem) {
   .session summary {
@@ -367,4 +432,5 @@ a.person-text:hover { color: var(--accent); }
   .session summary { padding: .65rem; grid-template-columns: minmax(0, 1fr) minmax(7rem, auto) auto; gap: .35rem .5rem; }
   .session-date { font-size: .73rem; }
   .toolbar label:first-child { flex: 1 1 8rem; }
+  .history-pagination:not([hidden]) { width: 100%; justify-content: flex-end; }
 }

@@ -16,7 +16,7 @@ function setup(t, extra = {}) {
   const messages = [];
   const monitor = createMonitor({
     databasePath: ':memory:',
-    ntfyTopic: 'synthetic_fixture',
+    getNotificationSettings: () => ({ enabled: true, serverUrl: 'https://ntfy.sh/', topic: 'synthetic_fixture', token: 'synthetic-token' }),
     fetchImpl: async (url, options) => {
       messages.push({ url, ...options, body: JSON.parse(options.body) });
       return new Response(null, { status: 200 });
@@ -81,7 +81,7 @@ test('删除状态跨重启保留，重新添加取消清理，到期只移除�
 });
 
 test('同一主播连麦从两个房间观察到时共享历史和首条通知', async (t) => {
-  const { monitor, messages } = setup(t, { ntfyToken: 'synthetic-token' });
+  const { monitor, messages } = setup(t);
   monitor.ingest(event('presence', { active: true, participants: [{ id: '1', name: '合成主播甲' }, { id: '2' }] }));
   monitor.ingest(event('presence', { roomId: '1002', anchor: '合成主播乙', active: true, participants: [{ id: '2', name: '合成主播乙' }] }));
   monitor.ingest(event('battle', { battleId: '3001', at: ORIGIN + 100 }));
@@ -220,6 +220,36 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
     for (const filename of await readdir(dir)) await unlink(join(dir, filename));
     await rmdir(dir);
   }
+});
+
+test('连麦历史翻页保留直播间筛选，同一时间的记录不会漏读', async t => {
+  const { monitor } = setup(t, { rooms: ['1001', '1002'] });
+  const server = createHistoryServer({ monitor });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const endpoint = 'http://127.0.0.1:' + server.address().port + '/api/sessions?';
+  const getPage = async (params) => {
+    const response = await fetch(endpoint + new URLSearchParams(params));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const record = (roomId, channelId, at = ORIGIN) =>
+    monitor.ingest(event('settlement', { roomId, channelId, at, startedAt: at - 100, battleId: channelId }));
+  record('1001', '2001');
+  record('1002', '2002');
+  record('1001', '2003');
+  record('1001', '2004');
+
+  const filter = { roomId: '1001', limit: '2' };
+  const first = await getPage(filter);
+  assert.deepEqual(first.sessions.map(session => session.channelId), ['2004', '2003']);
+  assert.ok(first.nextCursor);
+  record('1001', '2005', ORIGIN + 1000);
+  const second = await getPage({ ...filter, before: first.nextCursor });
+  assert.deepEqual(second.sessions.map(session => session.channelId), ['2001']);
+  assert.equal(second.nextCursor, null);
+  assert.equal((await getPage(filter)).sessions[0].channelId, '2005');
+  assert.equal((await fetch(endpoint + 'before=invalid')).status, 400);
 });
 
 test('网页支持单房间和全局暂停，恢复时保留房间设置和原会话', async (t) => {

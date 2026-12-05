@@ -5,27 +5,23 @@ import { createHistoryServer } from './history.mjs';
 import { observeDouyinDirect } from './douyin-direct.mjs';
 import { createCookieSettings } from './douyin-cookie-settings.mjs';
 import { parseRoomInput } from './douyin-room.mjs';
-
-const defaults = '926248861661,812195156626,114687942812';
+import { createNotificationSettings } from './notification-settings.mjs';
 
 function config(env, dryRun) {
-  const rooms = [...new Set((env.DOUYIN_ROOMS || defaults).trim().split(/[\s,]+/).map(entry => {
+  const rooms = [...new Set((env.DOUYIN_ROOMS ?? '').split(/[\s,]+/).filter(Boolean).map(entry => {
     const room = parseRoomInput(entry);
     if (!room?.roomId) throw new Error('DOUYIN_ROOMS 必须使用房间标识或 live.douyin.com 直播链接');
     return room.roomId;
   }))];
-  const ntfyTopic = dryRun ? 'local-preview' : env.NTFY_TOPIC?.trim();
-  if (!ntfyTopic || !/^[a-zA-Z0-9_-]{1,64}$/.test(ntfyTopic)) {
-    throw new Error('请设置有效的 NTFY_TOPIC（1 至 64 个字母、数字、下划线或连字符）');
-  }
   const port = Number(env.PORT || 8080);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 无效');
   const directory = resolve(env.DATA_DIR || 'data', ...(dryRun ? ['preview'] : []));
   mkdirSync(directory, { recursive: true });
   return {
-    rooms, ntfyTopic, ntfyToken: dryRun ? undefined : env.NTFY_TOKEN?.trim(), port,
+    rooms, port,
     host: dryRun ? '127.0.0.1' : env.HOST?.trim() || '0.0.0.0',
     databasePath: resolve(directory, 'history.sqlite3'), cookiePath: resolve(directory, 'douyin-cookie.json'),
+    notificationPath: resolve(directory, 'notification-settings.json'),
     workerPath: env.DOUYIN_COLLECTOR_PATH,
   };
 }
@@ -34,12 +30,14 @@ async function main() {
   const dryRun = process.argv.includes('--dry-run');
   const settings = config(process.env, dryRun);
   const cookieSettings = createCookieSettings(settings.cookiePath, process.env.DOUYIN_COOKIE);
+  const notificationSettings = createNotificationSettings(settings.notificationPath, process.env);
   if (process.env.DOUYIN_TRANSPORT?.trim() === 'browser') {
     console.warn('浏览器采集已移除，现使用 HTTP 和 WebSocket 直连。');
   }
   if (!cookieSettings.cookies.length) console.info('等待配置抖音 Cookie，历史网页仍可访问。');
   const monitor = createMonitor({
     ...settings,
+    getNotificationSettings: () => notificationSettings.current,
     ...(dryRun ? {
       async fetchImpl(_url, request) {
         console.info('本地预览模拟通知：%s', JSON.parse(request.body).title);
@@ -52,7 +50,7 @@ async function main() {
   const server = createHistoryServer({
     monitor, onMonitoringChanged: () => collector?.refresh(),
     resolveRoom: input => collector?.resolveRoom(input),
-    cookieSettings,
+    cookieSettings, notificationSettings,
     replaceCookies: (cookies, save) => collector?.replaceCookies(cookies, save),
   });
   let listening = false;

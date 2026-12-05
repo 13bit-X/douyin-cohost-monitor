@@ -24,6 +24,7 @@
             </button>
             <button id="refresh" class="button button-secondary" type="button">刷新</button>
             <button id="cookie-settings" class="button button-secondary" type="button" aria-haspopup="dialog">Cookie 设置</button>
+            <a class="button button-secondary" href="./settings/notifications">通知设置</a>
             <button id="add-anchor" class="button" type="button" aria-haspopup="dialog">添加主播</button>
           </div>
         </div>
@@ -42,7 +43,12 @@
         </dl>
         <div class="toolbar">
           <label>直播间<select id="room-filter"><option value="">全部直播间</option></select></label>
-          <label>显示条数<select id="limit-filter"><option value="25">25 条</option><option value="50" selected>50 条</option><option value="100">100 条</option><option value="200">200 条</option></select></label>
+          <label>每页条数<select id="limit-filter"><option value="25">25 条</option><option value="50" selected>50 条</option><option value="100">100 条</option><option value="200">200 条</option></select></label>
+          <nav id="history-pagination" class="history-pagination" aria-label="连麦历史分页" hidden>
+            <button id="history-prev" class="button button-secondary" type="button" aria-controls="session-list" disabled>上一页</button>
+            <span id="history-page" role="status">第 1 页</span>
+            <button id="history-next" class="button button-secondary" type="button" aria-controls="session-list" disabled>下一页</button>
+          </nav>
         </div>
         <div id="session-list" class="session-list" aria-busy="true"></div>
         <noscript><p class="empty">请启用 JavaScript 以查看主播状态和连麦历史。</p></noscript>

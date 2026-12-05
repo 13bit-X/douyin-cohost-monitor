@@ -10,13 +10,15 @@
 
 引入构建、本地运行、代码检查或测试工具时，请记录具体命令及其运行条件。遵循项目已有的格式化和命名约定。监控测试使用模拟或脱敏数据。修改浏览器操作流程时，请记录 Edge 环境、验证步骤和实际结果。
 
-本地需要 Node.js 24，编译直连采集器需要 Go 1.26 或更新版本。用 `npm run build:collector` 编译采集器，再用 `npm test` 跑合成测试。使用便携式 Go 时可设置 `GO_EXECUTABLE`。配置 `NTFY_TOPIC` 后用 `npm start` 本地运行。在 Windows PowerShell 中使用 `npm.cmd`。容器部署需要 Docker Engine 和 Compose v2，配置后用 `docker compose up -d --build` 启动，配置详情见 `README.md`。
+本地需要 Node.js 24，编译直连采集器需要 Go 1.26 或更新版本。用 `npm run build:collector` 编译采集器，再用 `npm test` 跑合成测试。使用便携式 Go 时可设置 `GO_EXECUTABLE`。用 `npm start` 本地运行。在 Windows PowerShell 中使用 `npm.cmd`。容器部署需要 Docker Engine 和 Compose v2，用 `docker compose up -d --build` 启动，配置详情见 `README.md`。
 
 用 `npm run preview` 启动本机预览。配置 Cookie 后采集公开直播间，通知使用模拟 ntfy。预览数据库位于 `data/preview/`。
 
 `.github/workflows/docker-publish.yml` 在推送 `main` 或 `v主版本.次版本.修订号` Git 标签时用 `docker build` 构建 Linux AMD64 镜像，通过容器内 `/healthz` 检查后用 `docker push` 发布到 Docker Hub。`main` 发布 `latest`，Git 版本标签发布对应的数字版本。仓库变量和密钥见 `README.md`。
 
 本地服务和 Compose 可通过 .env 中的 DOYIN_COOKIE 配置默认抖音 Cookie。监控页的「Cookie 设置」可实时切换采集会话，设置保存在监控数据目录的 douyin-cookie.json，优先于环境变量。有 Cookie 时直连，缺少 Cookie 时等待配置，历史网页继续可用。预览使用独立数据目录，测试使用合成 Cookie。
+
+通过首页的「通知设置」可修改 ntfy 地址、主题和令牌。网页设置保存在数据目录的 `notification-settings.json`，即时生效并优先于环境变量。主播通过网页或 `DOUYIN_ROOMS` 添加。
 
 ## Edge 浏览器操作
 

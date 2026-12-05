@@ -76,7 +76,8 @@ test('可信的完整名单推送会延后兜底查询，下一轮 PK 仍会查�
 
 test('普通连麦中途加入和离开的主播只更新卡片，同一场历史保留曾加入的主播', async t => {
   const sent = [];
-  const monitor = createMonitor({ databasePath: ':memory:', rooms: ['12345'], ntfyTopic: 'roster-fixture', logger: {},
+  const monitor = createMonitor({ databasePath: ':memory:', rooms: ['12345'], logger: {},
+    getNotificationSettings: () => ({ enabled: true, serverUrl: 'https://ntfy.example/', topic: 'roster-fixture' }),
     async fetchImpl(_url, request) { sent.push(JSON.parse(request.body)); return new Response(null, { status: 200 }); } });
   t.after(() => monitor.close());
   const channelId = '10001';

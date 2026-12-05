@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>通知设置 · 抖音连麦监控</title>
+    <link rel="stylesheet" href="../app.css">
+    <script type="module" src="../notification-settings.mjs"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="layout site-header-inner">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span>抖音连麦监控</div>
+      </div>
+    </header>
+    <main class="layout page">
+      <div class="page-title">
+        <h1>通知设置</h1>
+        <a class="button button-secondary" href="../">返回监控</a>
+      </div>
+      <form id="notification-form" class="settings-form" aria-label="ntfy 通知配置">
+        <fieldset id="notification-fields" class="anchor-form" disabled>
+          <label class="settings-checkbox"><input type="checkbox" name="enabled">启用 ntfy 通知</label>
+          <label for="server-url">ntfy 服务地址</label>
+          <input id="server-url" name="serverUrl" type="url" placeholder="https://ntfy.sh/" maxlength="2048" spellcheck="false">
+          <label for="notification-topic">订阅主题</label>
+          <input id="notification-topic" name="topic" maxlength="64" autocomplete="off" spellcheck="false">
+          <label for="notification-token">访问令牌（可选）</label>
+          <input id="notification-token" name="token" type="password" maxlength="1024" autocomplete="new-password"
+            aria-describedby="token-status">
+          <p id="token-status" class="cookie-status"></p>
+          <label id="clear-token-label" class="settings-checkbox" hidden><input type="checkbox" name="clearToken">清除已保存的令牌</label>
+          <div class="anchor-form-actions">
+            <button class="button" type="submit">保存设置</button>
+          </div>
+        </fieldset>
+        <p id="notification-status" class="status" role="status">正在读取设置…</p>
+        <p id="notification-error" class="monitoring-error" role="alert"></p>
+      </form>
+    </main>
+  </body>
+</html>
