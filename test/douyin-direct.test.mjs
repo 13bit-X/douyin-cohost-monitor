@@ -8,6 +8,7 @@ const liveRoomId = '10001';
 const channelId = '20001';
 const hostId = '101';
 const started = 1_800_000_000_000;
+const cookie = [{ name: 'session', value: 'original' }];
 const room = (status, active = true) => ({ status_code: 0, data: { data: [{
   id_str: liveRoomId, owner_user_id_str: hostId, status,
   owner: { nickname: '合成主播' }, linker_map: active ? { 1: channelId } : {},
@@ -33,7 +34,7 @@ function battle(id, finish = false, scoreId = '202', score = 83) {
     payload: Buffer.concat(fields).toString('base64') };
 }
 
-async function setup(t, { first = room(2), members = [['201', '10002']] } = {}) {
+async function setup(t, { first = room(2), members = [['201', '10002']], cookies = cookie } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: started });
   const events = [];
   const calls = [];
@@ -42,7 +43,7 @@ async function setup(t, { first = room(2), members = [['201', '10002']] } = {}) 
   let nextRoster = roster(...members);
   let enabled = true;
   const collector = await observeDouyinDirect({
-    roomIds: [roomId], isEnabled: () => enabled, ingest: event => events.push(event), logger: {},
+    roomIds: [roomId], isEnabled: () => enabled, ingest: event => events.push(event), logger: {}, cookies,
     startWorker: async input => {
       handlers = input;
       return {
@@ -102,7 +103,19 @@ test('Cookie 热切换失败时恢复旧采集会话', async t => {
   await assert.rejects(state.collector.replaceCookies([{ name: 'session', value: 'synthetic' }], () => {
     throw new Error('write failure');
   }), /write failure/);
-  assert.deepEqual(state.calls.filter(call => call.action === 'configure').map(call => call.args.cookie), ['', 'session=synthetic', '']);
+  assert.deepEqual(state.calls.filter(call => call.action === 'configure').map(call => call.args.cookie),
+    ['session=original', 'session=synthetic', 'session=original']);
+});
+
+test('空 Cookie 时等待配置，保存后开始直连采集，清除后停止请求', async t => {
+  const state = await setup(t, { first: room(2, false), cookies: [] });
+  assert.deepEqual(state.calls.map(call => call.action), ['configure']);
+  await state.collector.replaceCookies(cookie, () => {});
+  await setImmediate();
+  assert.deepEqual(state.calls.map(call => call.action), ['configure', 'configure', 'profile', 'start']);
+  await state.collector.replaceCookies([], () => {});
+  await state.advance(60_000);
+  assert.deepEqual(state.calls.map(call => call.action), ['configure', 'configure', 'profile', 'start', 'configure']);
 });
 
 test('连麦结束推送到达后，较早发出的名单响应不能恢复旧连麦', async t => {

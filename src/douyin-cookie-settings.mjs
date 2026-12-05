@@ -3,7 +3,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { parseDouyinCookies } from './douyin.mjs';
 
 export function createCookieSettings(path, fallback) {
-  // An empty saved value explicitly selects guest mode.
+  // An explicitly cleared Cookie stays cleared when the service restarts.
   let header = fallback;
   try {
     header = JSON.parse(readFileSync(path, 'utf8'));

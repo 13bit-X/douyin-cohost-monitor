@@ -2,7 +2,7 @@
 
 ## 项目结构
 
-本仓库用于抖音直播连麦监控。程序入口是 `src/main.mjs`。监控状态、历史与通知在 `src/monitor.mjs`，HTTP 和 WebSocket 直连采集器在 `collector/`，主播添加验证和浏览器采集在 `src/douyin.mjs`，房间标识和输入解析在 `src/douyin-room.mjs`，独立解析逻辑在 `src/douyin-snapshot.mjs` 和 `src/protocol.mjs`，头像地址校验在 `src/douyin-avatar.mjs`。监控网页和接口在 `public/` 与 `src/history.mjs`。测试及合成样例在 `test/`，实测在 `docs/anonymous-live-validation.md`。
+本仓库用于抖音直播连麦监控。程序入口是 `src/main.mjs`。监控状态、历史与通知在 `src/monitor.mjs`，HTTP 和 WebSocket 直连采集器在 `collector/`，采集调度在 `src/douyin-direct.mjs`，主播添加验证在 `src/douyin-room-verification.mjs`，房间标识和输入解析在 `src/douyin-room.mjs`，独立解析逻辑在 `src/douyin-snapshot.mjs` 和 `src/protocol.mjs`，头像地址校验在 `src/douyin-avatar.mjs`。监控网页和接口在 `public/` 与 `src/history.mjs`。测试及合成样例在 `test/`，实测在 `docs/anonymous-live-validation.md`。
 
 ## 开发与测试
 
@@ -10,13 +10,13 @@
 
 引入构建、本地运行、代码检查或测试工具时，请记录具体命令及其运行条件。遵循项目已有的格式化和命名约定。监控测试使用模拟或脱敏数据。修改浏览器操作流程时，请记录 Edge 环境、验证步骤和实际结果。
 
-本地需要 Node.js 24，编译直连采集器需要 Go 1.26 或更新版本。用 `npm ci` 安装依赖，用 `npm run build:collector` 编译采集器，再用 `npm test` 跑合成测试。使用便携式 Go 时可设置 `GO_EXECUTABLE`。浏览器兼容模式或需要网页验证的主播添加操作使用 `npx playwright install --only-shell chromium` 安装的无头 Chromium。配置 `NTFY_TOPIC` 后用 `npm start` 本地运行。在 Windows PowerShell 中使用 `npm.cmd` 和 `npx.cmd`。容器部署需要 Docker Engine 和 Compose v2，配置后用 `docker compose up -d --build` 启动，配置详情见 `README.md`。
+本地需要 Node.js 24，编译直连采集器需要 Go 1.26 或更新版本。用 `npm run build:collector` 编译采集器，再用 `npm test` 跑合成测试。使用便携式 Go 时可设置 `GO_EXECUTABLE`。配置 `NTFY_TOPIC` 后用 `npm start` 本地运行。在 Windows PowerShell 中使用 `npm.cmd`。容器部署需要 Docker Engine 和 Compose v2，配置后用 `docker compose up -d --build` 启动，配置详情见 `README.md`。
 
-用 `npm run preview` 启动本机预览，采集公开直播间并模拟 ntfy 通知。预览数据库位于 `data/preview/`。
+用 `npm run preview` 启动本机预览。配置 Cookie 后采集公开直播间，通知使用模拟 ntfy。预览数据库位于 `data/preview/`。
 
 `.github/workflows/docker-publish.yml` 在推送 `main` 或 `v主版本.次版本.修订号` Git 标签时用 `docker build` 构建 Linux AMD64 镜像，通过容器内 `/healthz` 检查后用 `docker push` 发布到 Docker Hub。`main` 发布 `latest`，Git 版本标签发布对应的数字版本。仓库变量和密钥见 `README.md`。
 
-本地服务和 Compose 可通过 .env 中的 DOYIN_COOKIE 配置默认抖音 Cookie。监控页的「Cookie 设置」可实时切换采集会话，设置保存在监控数据目录的 douyin-cookie.json，优先于环境变量。默认 `DOUYIN_TRANSPORT=auto`，有 Cookie 时直连，访客模式使用无头 Chromium。预览使用独立数据目录，测试使用合成 Cookie。
+本地服务和 Compose 可通过 .env 中的 DOYIN_COOKIE 配置默认抖音 Cookie。监控页的「Cookie 设置」可实时切换采集会话，设置保存在监控数据目录的 douyin-cookie.json，优先于环境变量。有 Cookie 时直连，缺少 Cookie 时等待配置，历史网页继续可用。预览使用独立数据目录，测试使用合成 Cookie。
 
 ## Edge 浏览器操作
 

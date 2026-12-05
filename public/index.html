@@ -28,6 +28,7 @@
           </div>
         </div>
         <p class="monitoring-error" id="monitoring-error" role="alert" hidden>总开关设置保存失败，请重试。</p>
+        <p class="status" id="cookie-required" role="status" hidden>请在「Cookie 设置」中配置抖音 Cookie 以开始采集。</p>
         <p class="anchor-add-result" id="anchor-add-result" role="status"></p>
         <p class="status" id="status" role="status">正在加载主播和记录…</p>
         <div id="anchor-list" class="anchor-list" aria-busy="true"></div>
@@ -80,7 +81,7 @@
           autocapitalize="none" spellcheck="false" autofocus>
         <p class="monitoring-error" id="cookie-form-error" role="alert"></p>
         <div class="anchor-form-actions cookie-form-actions">
-          <button id="cookie-clear" class="button button-secondary cookie-clear" type="button" disabled>恢复访客模式</button>
+          <button id="cookie-clear" class="button button-secondary cookie-clear" type="button" disabled>清除 Cookie</button>
           <button id="cookie-close" class="button button-secondary" type="button">关闭</button>
           <button id="cookie-submit" class="button" type="submit">保存</button>
         </div>

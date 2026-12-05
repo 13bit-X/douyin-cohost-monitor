@@ -131,3 +131,21 @@ Windows 上使用 Edge 和标准 Playwright MCP 在本机测试页暂停弯弯�
 2026-12-05 在 Windows 的 Edge 158.0.4370.61 上，标准 Playwright MCP 重连后刷新本机 8080 开发实例。七张主播卡片均显示删除入口，打开确认框后可见 30 天保留提示，点击「取消」后七张卡片仍在。
 
 使用 Playwright 1.58.2 启动独立的无头 Edge 158，在 375 像素宽视口连接内存 SQLite 测试实例。确认删除合成主播后，卡片消失，历史筛选项标为「已删除」，仍显示原连麦记录。通过「添加主播」重新录入同一房间后，卡片和原历史均可访问。Windows、Node.js 24 下运行 `npm.cmd test`，58 项通过。合成测试以指定时间验证跨重启保留、到期清理、重新添加取消清理，以及共同采集记录仍可访问。
+
+## 无浏览器的主播添加验证
+
+2026-12-05 在 Windows、Node.js 24.18.0 上，通过 `verifyRoomPage` 直接请求三个公开直播间 `114687942812`、`381119003675` 和 `12637989986`。首次无 Cookie 采样在三个直播间均从网页内嵌资料核实了主播身份。复测时三个直播间均进入「等待观测」，其中 `12637989986` 的响应经抽查为 HTTP 200 验证码页。从首次采样提取的三个公开主页均未提供可解析的主播资料，触发改用抖音号或直播间链接的提示。抽查了其中一个主页的响应，HTTP 状态为 200，HTML 内没有该主页的主播标识和内嵌资料。普通沙箱访问抖音时 DNS 解析失败，本轮公开网页验证使用了具备网络访问权限的 Node.js 进程。
+
+`node --test test/douyin-room-verification.test.mjs test/douyin-direct.test.mjs test/add-anchor.test.mjs` 使用合成数据验证房间详情优先、读取房间和主页的内嵌资料、验证码房间进入「等待观测」以及无资料时添加接口返回可操作的提示。
+
+## 无浏览器的本机开发实例
+
+2026-12-05 在 Windows 上用 Node.js 24.18.0 重启 8080 开发实例，沿用原监听地址、`.env` 和 `data/` 目录。重启后首页和 `/healthz` 均返回 HTTP 200。接口仍返回 6 个房间、3 个已启用房间和 63 条历史记录，总开关和 Cookie 仍为启用及已配置状态。进程启动了 Go 采集器，两个在播房间建立 WebSocket 推送连接。用 Edge 158 和标准 Playwright MCP 打开监控页，确认六张卡片和 Cookie 设置中的「已配置 Cookie」及「清除 Cookie」。
+
+将 `PORT` 设为 `18128`、`DATA_DIR` 设为独立目录并清空进程的 `DOUYIN_COOKIE` 后，以 `node src/main.mjs --dry-run` 启动预览。Edge 中的三个默认房间均显示「等待 Cookie」，页首提供配置指引，健康检查仍为 HTTP 200。
+
+## 无浏览器的 Linux AMD64 镜像
+
+2026-12-05 在隔离的 Alpine x86_64 虚拟机中，用 Docker 29.10.1 执行 `docker build --platform linux/amd64 --tag douyin-cohost-monitor:browserless-validation .`。在 `--network none` 下分别以 `node src/main.mjs --dry-run` 和默认启动命令运行容器，后者设置合成的 `NTFY_TOPIC`。两种方式的 `/healthz` 都返回 HTTP 200，预览容器达到 Docker 的 `healthy` 状态。镜像内的 Go 采集器可执行，检查未发现 Chromium、Playwright、应用的 `node_modules`，以及 GTK 3、NSS、ALSA 和 XComposite 等浏览器相关系统包。挂载只读 `test/` 后在该镜像内运行 `node --test test/douyin-direct.test.mjs test/douyin-room-verification.test.mjs test/douyin-worker.test.mjs`，17 项通过。
+
+构建产物的 Linux AMD64 OCI 清单为 `sha256:47838ed4a820ac2ddbd18ad89c3567765b3003da0cd82741ef251b1f6a86a334`。推送至虚拟机回环地址上的临时 Registry v3，再通过 Registry API 获取同一清单。两次将 10 个 gzip 压缩层的 `layers[].size` 相加，均得到 93,126,276 字节，即 93.13 MB。Docker Hub 的 0.1.0 Linux AMD64 镜像以同口径显示为 319.5 MB，新镜像减少约 226.37 MB（70.85%）。[Docker Hub 0.1.0 镜像层](https://hub.docker.com/repository/docker/y403321959/douyin-cohost-monitor/tags/0.1.0/sha256:cf7263c2f523ed09cb0381daae75e943a4c25ca4d0b0a18b54d5e1dae122659a)

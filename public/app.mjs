@@ -17,6 +17,7 @@ const cookieDialog = document.querySelector('#cookie-dialog');
 const cookieForm = document.querySelector('#cookie-form');
 const cookieInput = document.querySelector('#cookie-input');
 const cookieStatus = document.querySelector('#cookie-status');
+const cookieRequired = document.querySelector('#cookie-required');
 const cookieError = document.querySelector('#cookie-form-error');
 const cookieClear = document.querySelector('#cookie-clear');
 const cookieClose = document.querySelector('#cookie-close');
@@ -283,7 +284,8 @@ function renderRooms(rooms, removedRooms) {
 
 function anchorCard(room) {
   const enabled = room.enabled !== false;
-  const watching = monitoringEnabled !== false && enabled;
+  const paused = monitoringEnabled === false || !enabled;
+  const watching = !paused && cookieRequired.hidden;
   const card = element('article', 'anchor-card');
   const name = element('h2', 'anchor-name');
   const identity = personName(roomLabel(room), room.avatarUrl, { roomId: room.roomId });
@@ -296,7 +298,7 @@ function anchorCard(room) {
   name.append(identity);
   let badge;
   if (!watching) {
-    badge = element('span', 'chip anchor-state', '已暂停');
+    badge = element('span', 'chip anchor-state', paused ? '已暂停' : '等待 Cookie');
   } else if (room.active) {
     badge = element('span', 'chip anchor-state ' + (room.mode ? 'chip-pk' : 'chip-active'),
       room.mode ? room.mode + '中' : '连麦中');
@@ -372,6 +374,7 @@ function renderAnchors(rooms) {
   anchorRooms = rooms;
   const key = JSON.stringify([
     monitoringEnabled,
+    cookieRequired.hidden,
     rooms.map(({ lastSeenAt, ...room }) => room),
     [...monitoringRequests],
     [...monitoringErrors],
@@ -534,7 +537,7 @@ async function getJson(path, signal) {
 
 function showCookieStatus(configured) {
   cookieConfigured = configured;
-  cookieStatus.textContent = configured ? '已配置 Cookie' : '当前使用访客模式';
+  cookieStatus.textContent = configured ? '已配置 Cookie' : '等待配置 Cookie，直播采集已暂停';
   cookieClear.disabled = !configured;
 }
 
@@ -558,7 +561,7 @@ async function saveCookie(cookie) {
     }
     cookieForm.reset();
     showCookieStatus(result.configured);
-    cookieStatus.textContent += '，新设置已应用。';
+    if (result.configured) cookieStatus.textContent = '已保存 Cookie，采集会话已更新。';
     void load();
   } catch {
     cookieError.textContent = '无法确认 Cookie 是否已保存，请重新打开设置查看状态。';
@@ -596,6 +599,7 @@ async function load({ queryChanged = false, automatic = false } = {}) {
     const { rooms, removedHistoryRooms, sampledAt, receivedAt, monitoringEnabled: masterEnabled } = roomData;
     historyRetentionDays = roomData.historyRetentionDays;
     monitoringEnabled = masterEnabled !== false;
+    cookieRequired.hidden = roomData.douyinCookieConfigured !== false;
     renderMonitoringSwitch();
     renderRooms(rooms, removedHistoryRooms);
     renderAnchors(rooms);

@@ -1,5 +1,6 @@
-import { createRoomObserver, resolveRoomInBrowser } from './douyin.mjs';
+import { createRoomObserver } from './douyin.mjs';
 import { createRosterRefreshPolicy } from './douyin-roster-refresh.mjs';
+import { verifyRoomPage } from './douyin-room-verification.mjs';
 import { readHostRoster, readRoomDetails } from './douyin-snapshot.mjs';
 import { startDouyinWorker } from './douyin-worker.mjs';
 import { decodeBattle, decodeLinkMessage } from './protocol.mjs';
@@ -10,12 +11,13 @@ const ACTIVE_INTERVAL = 45_000;
 const ROUND_TIMEOUT = 14_000;
 
 export async function observeDouyinDirect({
-  roomIds, isEnabled = () => true, ingest, clock, cookies = [], executablePath, workerPath,
-  signal, onFatal, logger = console, startWorker = startDouyinWorker,
+  roomIds, isEnabled = () => true, ingest, clock, cookies = [], workerPath,
+  signal, onFatal, logger = console, startWorker = startDouyinWorker, fetchImpl,
 }) {
   signal?.throwIfAborted();
   const rooms = new Map();
   const roomIdByLiveId = new Map();
+  const verifications = new Map();
   let currentCookies = cookies;
   let closing;
   let replacing = false;
@@ -218,7 +220,7 @@ export async function observeDouyinDirect({
     if (closing || replacing || signal?.aborted) return [];
     const now = Date.now();
     const knownRooms = typeof roomIds === 'function' ? roomIds() : roomIds;
-    const enabled = new Set([...knownRooms].filter(id => isEnabled(id)));
+    const enabled = new Set(currentCookies.length ? [...knownRooms].filter(id => isEnabled(id)) : []);
     for (const [id, state] of rooms) {
       if (enabled.has(id)) continue;
       rooms.delete(id);
@@ -231,7 +233,7 @@ export async function observeDouyinDirect({
       if (!state) {
         state = { id, policy: createRosterRefreshPolicy(), pendingRounds: new Map(), rounds: new Set(), socketEpoch: 0,
           membershipRevision: 0 };
-        state.observer = createRoomObserver({ roomId: id, ingest, logger, clock, roomIdByLiveId, isEnabled: () => watching(state) });
+        state.observer = createRoomObserver({ roomId: id, ingest, roomIdByLiveId, isEnabled: () => watching(state) });
         rooms.set(id, state);
       }
       state.observer.expire(now);
@@ -267,6 +269,24 @@ export async function observeDouyinDirect({
     return worker.call('configure', { cookie: nextCookies.map(({ name, value }) => name + '=' + value).join('; ') });
   }
 
+  async function verify(input) {
+    const { roomId } = input;
+    if (roomId && currentCookies.length) {
+      try {
+        const details = readRoomDetails(await worker.call('profile', { room: roomId }));
+        if (details?.ownerId && typeof details.name === 'string' && details.name.trim()) {
+          return { roomId, anchor: details.name, ownerId: details.ownerId,
+            avatarUrl: details.avatarUrl, broadcasting: details.broadcasting };
+        }
+      } catch {
+        // A room page may still include the host identity when the endpoint does not.
+      } finally {
+        if (!rooms.has(roomId)) await worker.call('stop', { room: roomId }).catch(() => {});
+      }
+    }
+    return verifyRoomPage(input, { cookies: currentCookies, fetchImpl, signal });
+  }
+
   try {
     await configure(currentCookies);
     signal?.throwIfAborted();
@@ -276,18 +296,12 @@ export async function observeDouyinDirect({
     timer = setInterval(refresh, 1000);
     return {
       close, refresh,
-      async resolveRoom(input) {
-        if (!input.profileUrl) {
-          try {
-            const details = readRoomDetails(await worker.call('profile', { room: input.roomId }));
-            if (details?.ownerId && details.name) return { roomId: input.roomId, anchor: details.name,
-              ownerId: details.ownerId, avatarUrl: details.avatarUrl, broadcasting: details.broadcasting };
-          } catch { /* Fall back to verification for unresolved rooms. */ }
-          finally {
-            if (!rooms.has(input.roomId)) await worker.call('stop', { room: input.roomId }).catch(() => {});
-          }
-        }
-        return resolveRoomInBrowser(input, { cookies: currentCookies, executablePath });
+      resolveRoom(input) {
+        const key = input.roomId ?? input.profileUrl;
+        if (verifications.has(key)) return verifications.get(key);
+        const request = verify(input).finally(() => verifications.delete(key));
+        verifications.set(key, request);
+        return request;
       },
       async replaceCookies(nextCookies, save) {
         replacing = true;

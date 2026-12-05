@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { DOUYIN_AVATAR_DOMAINS } from './douyin-avatar.mjs';
 import { parseDouyinCookies } from './douyin.mjs';
 import { isRoomId, parseRoomInput } from './douyin-room.mjs';
+import { RoomVerificationError } from './douyin-room-verification.mjs';
 import { ROOM_HISTORY_RETENTION_DAYS } from './monitor.mjs';
 
 const assets = new Map([
@@ -111,6 +112,10 @@ async function addRoom(request, response, { monitor, logger, onMonitoringChanged
   try {
     room = await resolveRoom?.(input);
   } catch (error) {
+    if (error instanceof RoomVerificationError) {
+      sendJson(response, request.method, 422, { error: error.message });
+      return;
+    }
     logger.warn?.('解析抖音主播失败:', error.message);
     sendJson(response, request.method, 502, { error: '抖音暂时无法访问，请稍后重试' });
     return;
@@ -240,6 +245,7 @@ export function createHistoryServer({
         const sampledAt = monitor.douyinClock.now();
         sendJson(response, method, 200, {
           rooms: monitor.listRooms(sampledAt), sampledAt, monitoringEnabled: monitor.isMonitoringEnabled(),
+          douyinCookieConfigured: cookieSettings?.status().configured,
           removedHistoryRooms: monitor.listRemovedHistoryRooms(), historyRetentionDays: ROOM_HISTORY_RETENTION_DAYS,
         });
       } else if (url.pathname === '/api/sessions') {

@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { verifyRoomPage } from '../src/douyin-room-verification.mjs';
 import { parseRoomInput } from '../src/douyin-room.mjs';
 import { createHistoryServer } from '../src/history.mjs';
 import { createMonitor } from '../src/monitor.mjs';
@@ -35,6 +36,9 @@ test('网页添加主播后可筛选历史、暂停并在重启后保留', async
     }
     if (input.roomId === '54321') return { roomId: '54321', anchor, ownerId: '34567' };
     if (input.roomId === 'Awaiting_1') return { roomId: input.roomId, pending: true };
+    if (input.profileUrl) return verifyRoomPage(input, {
+      fetchImpl: async () => new Response('<title>抖音</title>', { headers: { 'Content-Type': 'text/html' } }),
+    });
     return null;
   };
   let monitor = createMonitor(settings);
@@ -53,6 +57,10 @@ test('网页添加主播后可筛选历史、暂停并在重启后保留', async
     assert.equal((await add('bad-id')).status, 400);
     assert.deepEqual(resolvedInputs, []);
     assert.equal((await add('Missing')).status, 422);
+    const unavailable = await add(profileUrl + '-Unavailable');
+    assert.equal(unavailable.status, 422);
+    assert.match((await unavailable.json()).error, /在抖音查看主播的抖音号或直播间链接后添加/);
+    assert.equal(refreshes, 0);
 
     const created = await add(profileUrl + '?vid=123');
     assert.equal(created.status, 201);

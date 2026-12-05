@@ -9,18 +9,12 @@ RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /out/douyin-collector .
 FROM node:24-bookworm-slim
 
 ENV NODE_ENV=production \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     DOUYIN_COLLECTOR_PATH=/usr/local/bin/douyin-collector \
     DATA_DIR=/app/data \
     PORT=8080
 
 WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev \
-    && ./node_modules/.bin/playwright install --with-deps --only-shell chromium \
-    && mkdir -p /app/data \
-    && chown node:node /app/data \
-    && rm -rf /var/lib/apt/lists/* /root/.npm
+RUN mkdir -p /app/data && chown node:node /app/data
 
 COPY src ./src
 COPY public ./public
