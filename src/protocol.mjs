@@ -1,4 +1,5 @@
 import { gunzipSync } from 'node:zlib';
+import { readAvatar } from './douyin-avatar.mjs';
 
 const MAX_FRAME_SIZE = 16 * 1024 * 1024;
 const MAX_FIELD_KEY = 0xffff_ffffn;
@@ -79,6 +80,21 @@ function str(fields, field) {
 function message(fields, field) {
   const bytes = lastField(fields, field, 2);
   return bytes && readFields(bytes);
+}
+
+function avatarImage(user, field) {
+  try {
+    const urls = message(user, field)?.get(1);
+    if (!urls) return undefined;
+    return {
+      url_list: urls
+        .filter((entry) => entry.wireType === 2)
+        .map((entry) => entry.value.toString('utf8')),
+    };
+  } catch {
+    // A broken optional thumbnail must not discard the participant.
+    return undefined;
+  }
 }
 
 function id(fields, numericField, stringField) {
@@ -165,10 +181,12 @@ function battleParticipants(fields, field) {
     const userId = id(user, 1, 5) ?? id(entry, 1);
     if (!userId) continue;
     const name = str(user, 2);
+    const avatarUrl = readAvatar(avatarImage(user, 3));
     const team = id(info, 10);
     participants.set(userId, {
       id: userId,
       ...(name ? { name } : {}),
+      ...(avatarUrl ? { avatarUrl } : {}),
       ...(team ? { team } : {}),
     });
   }
@@ -247,6 +265,7 @@ function roomAnchors(branch, { users, rooms }) {
     if (!linked || message(message(linked, 11), 3)) continue;
     const user = message(linked, 1);
     const name = str(user, 3);
+    const avatarUrl = readAvatar(avatarImage(user, 9), avatarImage(user, 10), avatarImage(user, 11));
     const roomId = id(user, undefined, 67);
     const linkStatus = uint(linked, 4);
     const joinedAt = epochTime(uint(message(message(linked, 11), 2), 6));
@@ -254,6 +273,7 @@ function roomAnchors(branch, { users, rooms }) {
       id: anchorId,
       liveRoomId,
       ...(name ? { name } : {}),
+      ...(avatarUrl ? { avatarUrl } : {}),
       ...(roomId ? { roomId } : {}),
       ...(linkStatus === undefined ? {} : { linkStatus: Number(linkStatus) }),
       ...(joinedAt === undefined ? {} : { joinedAt }),

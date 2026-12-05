@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDouyinJson, readHostRoster, readRoomDetails } from '../src/douyin-snapshot.mjs';
+import { readAvatar } from '../src/douyin-avatar.mjs';
 
 const at = Date.UTC(2026, 11, 5, 12);
 const channelId = '7832345678901234001';
@@ -45,6 +46,29 @@ test('requires the monitored host and a connected host in a different live room'
   assert.equal(result.active, true);
   assert.equal(result.startedAt, at - 7000);
   assert.deepEqual(result.participants.map(item => item.id), [anchorId, peer.user.id_str]);
+});
+
+test('keeps the monitored broadcaster and all eight peers, with their avatars', () => {
+  const users = Array.from({ length: 9 }, (_, index) => {
+    const userId = index === 0 ? anchorId : String(BigInt(anchorId) + BigInt(index));
+    const roomId = index === 0 ? liveRoomId : String(BigInt(otherLiveId) + BigInt(index));
+    const entry = host(userId, roomId, 3000);
+    entry.user.avatar_thumb = { url_list: ['https://p3.douyinpic.com/example/' + index + '.webp'] };
+    return entry;
+  });
+  const result = readHostRoster({ data: { user: users } }, room, query, at);
+  assert.equal(result.participants.length, 9);
+  assert.equal(new Set(result.participants.map(person => person.liveRoomId)).size, 9);
+  assert.deepEqual(result.participants.map(person => person.avatarUrl),
+    users.map(entry => entry.user.avatar_thumb.url_list[0]));
+});
+
+test('only uses HTTPS avatars hosted on approved Douyin domains', () => {
+  const url = 'https://p3.douyinpic.com/example/a.webp';
+  assert.equal(readAvatar({
+    url_list: ['http://p3.douyinpic.com/example/a.webp', 'https://douyinpic.com.example.org/a.webp', url]
+  }), url);
+  assert.equal(readAvatar('https://127.0.0.1/avatar', 'data:image/png;base64,x'), undefined);
 });
 
 test('excludes an audience interaction even when guest has their own room ID', () => {

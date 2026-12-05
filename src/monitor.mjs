@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { readAvatar } from './douyin-avatar.mjs';
 
 const NTFY_URL = 'https://ntfy.sh/';
 const MAX_HISTORY_ROWS = 500;
@@ -24,11 +25,46 @@ function mergeParticipants(previous, updates) {
     const person = { id: asId(item?.id), name: asName(item?.name), roomId: asId(item?.roomId) };
     for (const key of Object.keys(person)) if (!person[key]) delete person[key];
     if (!Object.keys(person).length) continue;
+    const avatarUrl = readAvatar(item?.avatarUrl);
+    if (avatarUrl) person.avatarUrl = avatarUrl;
     const index = previous.findIndex((known) => samePerson(known, person));
     if (index === -1) previous.push(person);
     else previous[index] = { ...previous[index], ...person };
   }
   return previous;
+}
+
+function isSourceAnchor(event, person) {
+  if (event.anchorId && person.id) return person.id === event.anchorId;
+  if (person.roomId) return person.roomId === event.roomId;
+  return Boolean(event.anchor && person.name === event.anchor);
+}
+
+function sessionParticipants(event, previous = []) {
+  const participants = mergeParticipants(previous, event.participants);
+  const source = participants.find(person => isSourceAnchor(event, person));
+  if (!source && !event.anchorId && !event.anchorAvatarUrl) return participants;
+  return mergeParticipants(participants, [{
+    id: event.anchorId || source?.id,
+    name: event.anchor || source?.name,
+    roomId: event.roomId,
+    avatarUrl: event.anchorAvatarUrl || source?.avatarUrl,
+  }]);
+}
+
+function broadcasterName(person) {
+  if (person.name) return `「${person.name}」`;
+  if (person.roomId) return `「直播间 ${person.roomId}」`;
+  return `「主播 ${person.id}」`;
+}
+
+function notificationMessage(event, kind) {
+  const participants = sessionParticipants(event);
+  const source = participants.find(person => isSourceAnchor(event, person));
+  const anchor = broadcasterName({ name: event.anchor || source?.name, roomId: event.roomId });
+  const counterparts = participants.filter(person => !isSourceAnchor(event, person)).map(broadcasterName);
+  const subject = counterparts.length ? `${anchor}与${counterparts.join('、')}` : anchor;
+  return event.ongoing ? `${subject}的${kind}已在进行。` : `${subject}开始${kind}。`;
 }
 
 function mergeScores(previous, updates) {
@@ -156,7 +192,7 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
 
   function recordRoom(session, event, previous, bind) {
     const anchor = event.anchor || previous?.anchor || '';
-    const participants = mergeParticipants(JSON.parse(session.participants), event.participants);
+    const participants = sessionParticipants(event, JSON.parse(session.participants));
     let startedAt = session.started_at;
     if (event.startedAt != null && (event.type === 'presence' || session.kind !== '普通连麦')) {
       startedAt = Math.min(startedAt ?? event.startedAt, event.startedAt);
@@ -170,12 +206,10 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
     const startedAt = event.startedAt ?? (event.ongoing || endedAt != null ? null : event.at);
     const session = queries.addSession.get(event.channelId, kind, startedAt, event.at, endedAt);
     const title = event.ongoing ? '连麦已在进行' : `${kind}开始`;
-    const anchor = event.anchor || `直播间 ${event.roomId}`;
-    const message = event.ongoing ? `${anchor} 的${kind}已在进行。` : `${anchor} 开始${kind}。`;
     const payload = JSON.stringify({
       topic,
       title,
-      message,
+      message: notificationMessage(event, kind),
       click: `https://live.douyin.com/${encodeURIComponent(event.roomId)}`,
     });
     queries.enqueue.run(session.id, topic && endedAt == null ? 'pending' : 'skipped', payload, Date.now());
@@ -223,6 +257,8 @@ export function createMonitor({ databasePath, ntfyTopic, ntfyToken, fetchImpl = 
       ...input,
       roomId: asId(input.roomId),
       anchor: asName(input.anchor),
+      anchorId: asId(input.anchorId),
+      anchorAvatarUrl: readAvatar(input.anchorAvatarUrl),
       at: asTime(input.at ?? Date.now()),
       startedAt: asTime(input.startedAt),
       channelId: asId(input.channelId),

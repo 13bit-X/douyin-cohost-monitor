@@ -1,3 +1,5 @@
+import { readAvatar } from './douyin-avatar.mjs';
+
 const roomFilter = document.querySelector('#room-filter');
 const limitFilter = document.querySelector('#limit-filter');
 const refreshButton = document.querySelector('#refresh');
@@ -51,18 +53,81 @@ function primaryRoom(session) {
   return session.rooms.find(room => room.roomId === roomFilter.value) || session.rooms[0];
 }
 
+function uniquePersonByName(participants, name) {
+  if (!name) return undefined;
+  const matches = participants.filter(person => person.name === name);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function personForRoom(participants, room) {
+  if (!room) return undefined;
+  const identified = participants.find(person => person.roomId && person.roomId === room.roomId);
+  if (identified) return identified;
+  const legacy = uniquePersonByName(participants, room.anchor);
+  return legacy && !legacy.roomId ? legacy : undefined;
+}
+
+function personForScore(participants, score) {
+  const identified = participants.find(person => score.id && person.id === score.id);
+  if (identified) return identified;
+  const legacy = uniquePersonByName(participants, score.name);
+  return legacy && (!score.id || !legacy.id) ? legacy : undefined;
+}
+
+function personName(name, avatarUrl, className) {
+  const person = element('span', className ? 'person-name ' + className : 'person-name');
+  const avatar = element('span', 'person-avatar');
+  const placeholder = element('span', 'avatar-placeholder', Array.from(name.trim())[0] || '·');
+  avatar.setAttribute('aria-hidden', 'true');
+  avatar.append(placeholder);
+
+  const source = readAvatar(avatarUrl);
+  if (source) {
+    const image = element('img');
+    image.alt = '';
+    image.width = image.height = 24;
+    image.loading = 'lazy';
+    image.decoding = 'async';
+    image.referrerPolicy = 'no-referrer';
+    image.addEventListener('load', () => {
+      image.classList.add('avatar-loaded');
+      placeholder.hidden = true;
+    }, { once: true });
+    image.addEventListener('error', () => image.remove(), { once: true });
+    image.src = source;
+    avatar.append(image);
+  }
+
+  person.append(avatar, element('span', 'person-text', name));
+  return person;
+}
+
 function showPeople(session) {
   const primary = primaryRoom(session);
-  const host = roomLabel(primary);
-  const otherRooms = session.rooms.filter(room => room.roomId !== primary?.roomId).map(roomLabel);
-  const counterparts = session.participants
-    .filter(person => (!primary?.roomId || person.roomId !== primary.roomId) && person.name !== host)
-    .map(person => person.name || (person.roomId ? '直播间 ' + person.roomId : ''))
-    .filter(Boolean);
-  return {
-    host,
-    peers: [...new Set([...otherRooms, ...counterparts])],
+  const participants = session.participants;
+  const hostPerson = personForRoom(participants, primary);
+  const host = {
+    name: primary?.anchor || hostPerson?.name || roomLabel(primary),
+    avatarUrl: hostPerson?.avatarUrl,
   };
+
+  const listed = new Set(hostPerson ? [hostPerson] : []);
+  const peers = [];
+  for (const room of session.rooms) {
+    if (room === primary) continue;
+    const person = personForRoom(participants, room);
+    if (person) listed.add(person);
+    peers.push({ name: room.anchor || person?.name || roomLabel(room), avatarUrl: person?.avatarUrl });
+  }
+  for (const person of participants) {
+    if (listed.has(person)) continue;
+    if (person.roomId && session.rooms.some(room => room.roomId === person.roomId)) continue;
+    peers.push({
+      name: person.name || roomLabel(person),
+      avatarUrl: person.avatarUrl,
+    });
+  }
+  return { host, peers };
 }
 
 function fact(container, label, content) {
@@ -73,7 +138,7 @@ function fact(container, label, content) {
   container.append(item);
 }
 
-function roundCard(round, index, endedAt) {
+function roundCard(round, index, endedAt, participants) {
   const card = element('li', 'round-card');
   card.append(element('h3', '', '第 ' + (index + 1) + ' 轮 · ' + round.mode));
   const timing = element('p', 'round-meta');
@@ -92,13 +157,15 @@ function roundCard(round, index, endedAt) {
   const scores = element('ul', 'scores');
   for (const [scoreIndex, score] of round.scores.entries()) {
     const item = element('li', 'score');
-    const name = score.name || (score.team != null ? '队伍 ' + score.team : '参与方 ' + (scoreIndex + 1));
-    const label = score.name && score.team != null ? name + ' · 队伍 ' + score.team : name;
+    const person = personForScore(participants, score);
+    const nickname = score.name || person?.name;
+    const name = nickname || (score.team != null ? '队伍 ' + score.team : '参与方 ' + (scoreIndex + 1));
+    const label = nickname && score.team != null ? name + ' · 队伍 ' + score.team : name;
     const missing = score.score == null;
     const value = missing ? '未获取' : String(score.score);
     const summary = score.teamScore == null ? value : value + ' · 队伍 ' + score.teamScore;
     item.append(
-      element('span', '', label),
+      nickname ? personName(label, person?.avatarUrl) : element('span', '', label),
       element('span', missing && score.teamScore == null ? 'score-value score-value-missing' : 'score-value', summary),
     );
     scores.append(item);
@@ -114,11 +181,14 @@ function sessionCard(session, open) {
   details.open = open;
 
   const summary = element('summary');
-  const people = element('span', 'session-people');
-  people.append(
-    element('span', 'session-anchor', host),
-    element('span', 'session-partner', peers.length ? '与 ' + peers.join('、') : '对方待识别'),
-  );
+  const anchor = personName(host.name, host.avatarUrl, 'session-anchor');
+  const partners = element('span', 'session-partner');
+  if (peers.length) {
+    partners.append(element('span', 'session-partner-label', '与'));
+    for (const peer of peers) partners.append(personName(peer.name, peer.avatarUrl));
+  } else {
+    partners.append('对方待识别');
+  }
   const chips = element('span', 'session-tags');
   chips.append(
     element('span', session.endedAt ? 'chip' : 'chip chip-active', session.endedAt ? '已结束' : '进行中'),
@@ -129,7 +199,7 @@ function sessionCard(session, open) {
     timeNode(session.startedAt || session.firstSeenAt),
     element('span', '', session.startedAt ? '开始时间' : '首次发现'),
   );
-  summary.append(people, chips, date);
+  summary.append(anchor, chips, date, partners);
 
   const detail = element('div', 'session-detail');
   const facts = element('dl', 'session-facts');
@@ -141,7 +211,7 @@ function sessionCard(session, open) {
 
   if (session.rounds.length) {
     const rounds = element('ol', 'round-list');
-    session.rounds.forEach((round, index) => rounds.append(roundCard(round, index, session.endedAt)));
+    session.rounds.forEach((round, index) => rounds.append(roundCard(round, index, session.endedAt, session.participants)));
     detail.append(element('h2', 'round-heading', '逐轮结算'), rounds);
   }
   details.append(summary, detail);

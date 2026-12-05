@@ -32,6 +32,7 @@ const channel = '7112345678901234567';
 const battleId = '7212345678901234567';
 const startedAt = 1_750_000_000_000;
 const common = bytes(1, payload(integer(3, firstRoom), integer(4, startedAt)));
+const approvedAvatar = 'https://p3.douyinpic.com/avatar/host.png';
 
 function settings(status) {
   return bytes(2, payload(
@@ -71,30 +72,33 @@ test('accepts an actual PK start and ignores duplicate status types and live sco
 });
 
 test('settlement preserves numeric zero, separates unavailable scores and retains team totals', () => {
-  const user = (id, name, team) => payload(
+  const user = (id, name, team, avatar) => payload(
     integer(1, id),
-    bytes(2, payload(bytes(1, payload(integer(1, id), bytes(2, name))), integer(10, team))),
+    bytes(2, payload(
+      bytes(1, payload(integer(1, id), bytes(2, name), bytes(3, avatar))),
+      integer(10, team),
+    )),
   );
   const result = decodeBattle({
     method: 'LinkMicBattleFinishMethod',
     payload: payload(
       common, settings(2),
-      bytes(12, user(11, '主播甲', 5)),
-      bytes(12, user(22, '主播乙', 6)),
+      bytes(12, user(11, '主播甲', 5, bytes(1, approvedAvatar))),
+      bytes(12, user(22, '主播乙', 6, Buffer.from([0xff]))),
       bytes(4, payload(integer(1, 0), integer(2, 11), integer(19, '9100000000000000'))),
       bytes(4, payload(bytes(8, '22'), bytes(15, '未显示'))),
     ),
   });
   assert.equal(result.type, 'settlement');
   assert.deepEqual(result.scores, [
-    { id: '11', name: '主播甲', team: '5', score: 0, teamScore: '9100000000000000' },
+    { id: '11', name: '主播甲', avatarUrl: approvedAvatar, team: '5', score: 0, teamScore: '9100000000000000' },
     { id: '22', name: '主播乙', team: '6', score: null },
   ]);
 });
 
-function rosterMember(id, name, publicRoomId, mode = 2) {
+function rosterMember(id, name, publicRoomId, mode = 2, ...userFields) {
   return payload(
-    bytes(1, payload(integer(1, id), bytes(3, name), bytes(67, publicRoomId))),
+    bytes(1, payload(integer(1, id), bytes(3, name), bytes(67, publicRoomId), ...userFields)),
     integer(4, 2),
     bytes(11, bytes(mode, integer(6, startedAt))),
   );
@@ -140,4 +144,25 @@ test('does not produce a presence event from an invitation', () => {
     type: 'presence', channelId: channel, sourceRoomId: firstRoom, at: startedAt,
     active: false, participants: [],
   });
+});
+
+test('decodes all nine broadcasters through the frame envelope and tolerates broken thumbnails', () => {
+  const rooms = Array.from({ length: 9 }, (_, index) => {
+    const roomId = (BigInt(firstRoom) + BigInt(index)).toString();
+    const thumb = index === 1
+      ? Buffer.from([0xff])
+      : payload(bytes(1, 'https://p3.douyinpic.com.example.test/invalid.png'), bytes(1, approvedAvatar));
+    const fallback = index === 1 ? bytes(10, bytes(1, approvedAvatar)) : Buffer.alloc(0);
+    return roomEntry(roomId, index + 10, rosterMember(index + 10, '主播' + index,
+      String(index + 100), 2, bytes(9, thumb), fallback));
+  });
+  const audience = roomEntry('7012345678901234999', 999,
+    rosterMember(999, '观众', '999', 3, bytes(9, bytes(1, approvedAvatar))));
+  const input = rosterMessage(...rooms, audience);
+  const frame = payload(bytes(6, 'gzip'), bytes(7, 'pb'), bytes(8, gzipSync(message(input.method, input.payload))));
+  const [decoded] = decodeFrame(frame);
+  const update = decodeLinkMessage(decoded);
+  assert.equal(update.participants.length, 9);
+  assert.deepEqual(update.participants.map(({ id }) => id), ['10', '11', '12', '13', '14', '15', '16', '17', '18']);
+  assert.ok(update.participants.every(({ name, avatarUrl }) => name && avatarUrl === approvedAvatar));
 });

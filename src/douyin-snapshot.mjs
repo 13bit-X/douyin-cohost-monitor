@@ -1,3 +1,5 @@
+import { readAvatar } from './douyin-avatar.mjs';
+
 // JSON.parse source text preserves Douyin's 64-bit numeric IDs exactly.
 export function parseDouyinJson(text) {
   return JSON.parse(text, (_key, value, context) =>
@@ -27,10 +29,12 @@ export function readRoomDetails(payload) {
     douyinId(room?.owner_user_id) ?? douyinId(room?.owner?.id);
   if (!room || !liveRoomId || !ownerId || Number(payload.status_code ?? 0) !== 0) return null;
   const channelMap = room.linker_map;
+  const avatarUrl = readAvatar(room.owner?.avatar_thumb, room.owner?.avatar_medium, room.owner?.avatar_large);
   return {
     liveRoomId,
     ownerId,
     name: room.owner?.nickname,
+    ...(avatarUrl ? { avatarUrl } : {}),
     offline: room.status === 3 || room.status === 4,
     channelIds: channelMap && typeof channelMap === 'object'
       ? Object.values(channelMap).map(douyinId).filter(Boolean) : null
@@ -50,7 +54,12 @@ function readHost(entry, room, at) {
   const owner = id === room.ownerId;
   const liveRoomId = owner ? room.liveRoomId : ownerRooms.find(value => value !== room.liveRoomId);
   if (!liveRoomId || (!owner && ownerRooms.includes(room.liveRoomId))) return null;
-  return { id, name: user.nickname, liveRoomId, joinedAt: timestampMs(cohost.join_channel_time, at) };
+  const avatarUrl = readAvatar(user.avatar_thumb, user.avatar_medium, user.avatar_large,
+    owner ? room.avatarUrl : undefined);
+  return {
+    id, name: user.nickname, liveRoomId, joinedAt: timestampMs(cohost.join_channel_time, at),
+    ...(avatarUrl ? { avatarUrl } : {})
+  };
 }
 
 export function readHostRoster(payload, room, query, at = Date.now()) {

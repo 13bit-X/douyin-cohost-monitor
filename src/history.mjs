@@ -1,15 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { DOUYIN_AVATAR_DOMAINS } from './douyin-avatar.mjs';
 
 const assets = new Map([
-  ['/', ['index.html', 'text/html; charset=utf-8']],
-  ['/app.css', ['app.css', 'text/css; charset=utf-8']],
-  ['/app.mjs', ['app.mjs', 'text/javascript; charset=utf-8']],
+  ['/', ['../public/index.html', 'text/html; charset=utf-8']],
+  ['/app.css', ['../public/app.css', 'text/css; charset=utf-8']],
+  ['/app.mjs', ['../public/app.mjs', 'text/javascript; charset=utf-8']],
+  ['/douyin-avatar.mjs', ['./douyin-avatar.mjs', 'text/javascript; charset=utf-8']],
 ]);
+
+const imageSources = DOUYIN_AVATAR_DOMAINS
+  .flatMap(domain => ['https://' + domain, 'https://*.' + domain])
+  .join(' ');
 
 const responseHeaders = {
   'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src " + imageSources + "; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
 };
@@ -43,7 +49,7 @@ function sessionQuery(params) {
 export function createHistoryServer({ monitor, logger = console }) {
   const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => [
     route,
-    { mime, body: readFileSync(new URL(`../public/${filename}`, import.meta.url)) },
+    { mime, body: readFileSync(new URL(filename, import.meta.url)) },
   ]));
 
   return createServer((request, response) => {

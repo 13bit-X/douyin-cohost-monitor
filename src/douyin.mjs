@@ -26,10 +26,15 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
   const pendingPresence = new Map();
 
   function publish(event) {
-    const participants = event.participants?.map(({ id, name, roomId: publicId, liveRoomId }) => ({
-      id, name, roomId: publicId ?? roomIdByLiveId.get(liveRoomId)
+    const participants = event.participants?.map(({ id, name, roomId: publicId, liveRoomId, avatarUrl }) => ({
+      id, name, roomId: id === details?.ownerId ? roomId : publicId ?? roomIdByLiveId.get(liveRoomId),
+      avatarUrl: avatarUrl ?? (id === details?.ownerId ? details?.avatarUrl : undefined)
     }));
-    ingest({ ...event, roomId, anchor: details?.name, participants });
+    const own = participants?.find(person => person.id === details?.ownerId);
+    ingest({
+      ...event, roomId, anchor: details?.name || own?.name, anchorId: details?.ownerId,
+      anchorAvatarUrl: details?.avatarUrl ?? own?.avatarUrl, participants
+    });
   }
 
   function processRound(round, at) {
@@ -37,9 +42,15 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger }) {
     const roundAt = timestampMs(round.at, at) ?? at;
     const matchesRoom = !round.sourceRoomId || round.sourceRoomId === details?.liveRoomId;
     if (matchesRoom && hostSession && (round.type === 'settlement' || active === round.channelId)) {
+      const participants = hostSession.participants.map(person => {
+        const profile = round.participants?.find(candidate => candidate.id === person.id);
+        return profile ? {
+          ...person, name: person.name || profile.name, avatarUrl: person.avatarUrl ?? profile.avatarUrl
+        } : person;
+      });
       publish({
         ...round, at: round.type === 'battle' ? Math.max(roundAt, lastPresenceAt) : roundAt,
-        participants: hostSession.participants,
+        participants,
         ongoing: round.startedAt ? round.startedAt < watchStartedAt : hostSession.ongoing
       });
     } else {

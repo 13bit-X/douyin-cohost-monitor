@@ -42,9 +42,54 @@ test('同一主播连麦从两个房间观察到时共享历史和首条通知',
   const [session] = monitor.listSessions({ roomId: '1002' });
   assert.equal(session.notificationStatus, 'sent');
   assert.equal(session.rooms.length, 2);
-  assert.deepEqual(session.participants[1], { id: '2', name: '合成主播乙' });
+  assert.deepEqual(session.participants[1], { id: '2', name: '合成主播乙', roomId: '1002' });
   assert.deepEqual(session.rounds.map(({ battleId }) => battleId), ['3001']);
   assert.equal(monitor.listSessions().length, 1);
+});
+
+test('九人连麦保存全部主播头像且在首条通知列出八位对方主播', async (t) => {
+  const { monitor, messages } = setup(t);
+  const avatarUrl = 'https://p3-webcast.douyinpic.com/img/fixture/avatar.png';
+  const peers = Array.from({ length: 8 }, (_, index) => ({
+    id: String(index + 2), name: `对方主播${index + 1}`, roomId: String(1002 + index), avatarUrl,
+  }));
+  monitor.ingest(event('presence', {
+    active: true,
+    anchorId: '1',
+    anchorAvatarUrl: avatarUrl,
+    participants: [{ id: '1', name: '原始名单中的本房主播' }, ...peers],
+  }));
+  await monitor.flush();
+  monitor.ingest(event('presence', {
+    active: true,
+    anchorId: '1',
+    at: ORIGIN + 10,
+    participants: [{ id: '2', name: peers[0].name, avatarUrl: 'https://example.com/other.png' }],
+  }));
+  await monitor.flush();
+
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].body.message,
+    `「合成主播甲」与${peers.map(({ name }) => `「${name}」`).join('、')}开始普通连麦。`);
+  assert.deepEqual(monitor.listSessions()[0].participants, [
+    { id: '1', name: '合成主播甲', roomId: '1001', avatarUrl }, ...peers,
+  ]);
+});
+
+test('直接 PK 和进行中提醒为缺少昵称的主播使用带引号的标识', async (t) => {
+  const { monitor, messages } = setup(t);
+  const participants = [{ roomId: '1001' }, { id: '2', roomId: '1002' }, { id: '3' }];
+  monitor.ingest(event('battle', { anchor: '', battleId: '3001', participants }));
+  monitor.ingest(event('presence', {
+    ongoing: true, active: true, channelId: '2002', at: ORIGIN + 10,
+    participants: [{ id: '1', name: '合成主播甲' }, { id: '4', name: '合成主播丁' }],
+  }));
+  await monitor.flush();
+
+  assert.deepEqual(messages.map(message => message.body.message), [
+    '「直播间 1001」与「直播间 1002」、「主播 3」开始PK。',
+    '「合成主播甲」与「合成主播丁」的普通连麦已在进行。',
+  ]);
 });
 
 test('各轮结算独立保留，重复结算保留已确认的零分', async (t) => {
@@ -71,7 +116,8 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
   const open = () => setup(t, { databasePath });
   const initial = open();
   try {
-    initial.monitor.ingest(event('presence', { active: true, ongoing: true }));
+    const legacyParticipant = { id: '2', name: '合成主播乙' };
+    initial.monitor.ingest(event('presence', { active: true, ongoing: true, participants: [legacyParticipant] }));
     initial.monitor.ingest(event('battle', { battleId: '3001', at: ORIGIN + 10, startedAt: ORIGIN + 5 }));
     await initial.monitor.flush();
     assert.equal(initial.messages[0].body.title, '连麦已在进行');
@@ -80,11 +126,16 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
 
     const restarted = open();
     try {
-      restarted.monitor.ingest(event('presence', { active: true, ongoing: true, at: ORIGIN + 20 }));
+      assert.deepEqual(restarted.monitor.listSessions()[0].participants, [legacyParticipant]);
+      const avatarUrl = 'https://p3-webcast.douyinpic.com/img/fixture/avatar.png';
+      restarted.monitor.ingest(event('presence', {
+        active: true, ongoing: true, at: ORIGIN + 20, participants: [{ id: '2', avatarUrl }],
+      }));
       await restarted.monitor.flush();
       assert.equal(restarted.messages.length, 0);
       assert.equal(restarted.monitor.listSessions().length, 1);
       assert.equal(restarted.monitor.listSessions()[0].notificationStatus, 'sent');
+      assert.deepEqual(restarted.monitor.listSessions()[0].participants, [{ ...legacyParticipant, avatarUrl }]);
     } finally {
       await restarted.monitor.close();
     }
