@@ -1,0 +1,315 @@
+import { createRoomObserver, resolveRoomInBrowser } from './douyin.mjs';
+import { createRosterRefreshPolicy } from './douyin-roster-refresh.mjs';
+import { readHostRoster, readRoomDetails } from './douyin-snapshot.mjs';
+import { startDouyinWorker } from './douyin-worker.mjs';
+import { decodeBattle, decodeLinkMessage } from './protocol.mjs';
+
+const OFFLINE_INTERVAL = 5 * 60_000;
+const IDLE_INTERVAL = 8000;
+const ACTIVE_INTERVAL = 45_000;
+const ROUND_TIMEOUT = 14_000;
+
+export async function observeDouyinDirect({
+  roomIds, isEnabled = () => true, ingest, clock, cookies = [], executablePath, workerPath,
+  signal, onFatal, logger = console, startWorker = startDouyinWorker,
+}) {
+  signal?.throwIfAborted();
+  const rooms = new Map();
+  const roomIdByLiveId = new Map();
+  let currentCookies = cookies;
+  let closing;
+  let replacing = false;
+  let timer;
+
+  function watching(state) {
+    return !closing && !replacing && !signal?.aborted && rooms.get(state.id) === state && isEnabled(state.id);
+  }
+
+  function report(state, stage) {
+    const now = Date.now();
+    if (!watching(state) || now - (state.lastWarning ?? 0) < 30_000) return;
+    state.lastWarning = now;
+    logger.warn('直播间 %s %s', state.id, stage);
+  }
+
+  function applyClock(result, startedAt) {
+    if (result?.date) clock?.sample(result.date, result.age, startedAt, Date.now());
+  }
+
+  function rememberRound(state, round) {
+    const key = round.channelId + ':' + round.battleId;
+    state.rounds.add(key);
+    state.pendingRounds.delete(key);
+    if (state.rounds.size > 40) state.rounds.delete(state.rounds.values().next().value);
+  }
+
+  async function readRoster(state, channelId) {
+    if (!watching(state) || !state.details?.ownerId || state.details.offline) return;
+    const at = Date.now();
+    const ticket = state.policy.take(channelId, at, state.observer.activeChannel() === channelId);
+    if (!ticket) return;
+    const { liveRoomId, ownerId } = state.details;
+    const revision = state.membershipRevision;
+    let snapshot;
+    try {
+      const result = await worker.call('roster', { room: state.id, liveId: liveRoomId, channelId, anchorId: ownerId },
+        { withMetadata: true });
+      if (!watching(state) || state.details?.liveRoomId !== liveRoomId || state.details.offline) return;
+      applyClock(result, at);
+      if (state.membershipRevision !== revision) return;
+      snapshot = readHostRoster(result.data, state.details, { channelId, liveRoomId }, clock?.now() ?? Date.now());
+      if (!snapshot) return;
+      const sampledAt = Date.now();
+      const settlements = [];
+      if (snapshot.active) {
+        for (const { round, version, receivedAt, settlements: pendingSettlements } of state.pendingRounds.values()) {
+          if (round.channelId !== channelId || version > ticket.version || sampledAt - receivedAt > ROUND_TIMEOUT) continue;
+          state.observer.processRound(round, receivedAt, true);
+          settlements.push(...pendingSettlements);
+          rememberRound(state, round);
+        }
+        if (snapshot.battle) rememberRound(state, snapshot.battle);
+      }
+      if (state.observer.presence(snapshot, sampledAt)) state.membershipRevision++;
+      for (const { round, at } of settlements) state.observer.processRound(round, at);
+    } catch {
+      report(state, '连麦名单查询失败，稍后重试');
+    } finally {
+      state.policy.finish(ticket, Boolean(snapshot), Date.now());
+    }
+  }
+
+  function hintRoster(state, channelId, reason) {
+    const version = state.policy.hint(channelId, reason, Date.now());
+    void readRoster(state, channelId);
+    return version;
+  }
+
+  function onPush({ room, method, payload }) {
+    const state = rooms.get(room);
+    if (!state || !watching(state) || state.details?.offline) return;
+    const at = Date.now();
+    try {
+      const message = { method, payload: Buffer.from(payload, 'base64') };
+      const ordinary = decodeLinkMessage(message);
+      if (ordinary) {
+        if (state.observer.processLink(ordinary, at)) {
+          state.membershipRevision++;
+          if (ordinary.active) state.policy.confirmMembershipPush(ordinary.channelId, at);
+        }
+      } else if (/^(?:Webcast)?LinkMessage$/.test(method) && at - (state.lastMembershipHint ?? 0) >= 4000) {
+        state.lastMembershipHint = at;
+        const channel = state.observer.activeChannel();
+        if (channel) hintRoster(state, channel, 'membership update');
+        else void readProfile(state);
+      }
+      const round = decodeBattle(message);
+      if (round && (!round.sourceRoomId || round.sourceRoomId === state.details?.liveRoomId)) {
+        const key = round.channelId + ':' + round.battleId;
+        if (round.type === 'settlement') {
+          const pending = state.pendingRounds.get(key);
+          if (!pending) state.observer.processRound(round, at);
+          else {
+            const scoreKey = JSON.stringify(round.scores ?? []);
+            if (!pending.settlements.some(item => item.scoreKey === scoreKey) && pending.settlements.length < 32) {
+              pending.settlements.push({ round, at, scoreKey });
+            }
+          }
+        } else {
+          if (!state.rounds.has(key) && !state.pendingRounds.has(key)) {
+            const version = state.policy.hint(round.channelId, 'new PK round', at);
+            state.pendingRounds.set(key, { round, version, receivedAt: at, settlements: [] });
+            if (state.pendingRounds.size > 16) state.pendingRounds.delete(state.pendingRounds.keys().next().value);
+            void readRoster(state, round.channelId);
+          }
+        }
+      }
+      if (method === 'WebcastControlMessage') void readProfile(state);
+    } catch {
+      report(state, '读取实时推送失败');
+    }
+  }
+
+  function onSocket({ room, connected }) {
+    const state = rooms.get(room);
+    if (!state || !watching(state) || !state.lastStart || state.details?.broadcasting !== true) return;
+    if (connected && !state.connected) logger.info('直播间 %s 已建立纯数据推送连接', room);
+    state.connected = connected;
+  }
+
+  const worker = await startWorker({ workerPath, onPush, onSocket, onFatal, signal, logger });
+
+  function startListening(state, now) {
+    if (!watching(state) || state.details?.broadcasting !== true || state.connected || state.starting ||
+      now - (state.lastStart ?? 0) < 30_000) return;
+    state.lastStart = now;
+    const epoch = state.socketEpoch;
+    state.starting = worker.call('start', { room: state.id }).catch(() => {
+      report(state, '推送连接启动失败，稍后重试');
+    }).finally(() => { if (state.socketEpoch === epoch) state.starting = undefined; });
+  }
+
+  function stopListening(state) {
+    state.connected = false;
+    state.starting = undefined;
+    state.lastStart = undefined;
+    state.socketEpoch++;
+    return worker.call('stop', { room: state.id }).catch(() => {});
+  }
+
+  async function readProfile(state) {
+    const now = Date.now();
+    if (!watching(state) || state.probing || now - (state.lastProfile ?? 0) < IDLE_INTERVAL) return;
+    const revision = state.membershipRevision;
+    state.lastProfile = now;
+    state.probing = true;
+    try {
+      const result = await worker.call('profile', { room: state.id }, { withMetadata: true });
+      if (!watching(state)) return;
+      applyClock(result, now);
+      const details = readRoomDetails(result.data);
+      if (!details) {
+        report(state, '纯数据房间详情暂不可用，可能需要更新抖音 Cookie');
+        return;
+      }
+      const previous = state.details;
+      const previousChannel = state.observer.activeChannel();
+      const missingChannel = previousChannel && details.channelIds && !details.channelIds.includes(previousChannel);
+      if (state.membershipRevision !== revision && previous &&
+        (details.offline || missingChannel || details.channelIds?.length === 0 || previous.liveRoomId !== details.liveRoomId)) {
+        if (state.observer.activeChannel()) state.lastProfile = Date.now() - ACTIVE_INTERVAL + IDLE_INTERVAL;
+        return;
+      }
+      if (previous && previous.liveRoomId !== details.liveRoomId) {
+        state.policy.clear();
+        state.pendingRounds.clear();
+        state.rounds.clear();
+        state.membershipRevision++;
+        await stopListening(state);
+        if (!watching(state)) return;
+      }
+      state.details = details;
+      if (details.offline || missingChannel || details.channelIds?.length === 0) state.membershipRevision++;
+      state.observer.setDetails(details, Date.now());
+      if (missingChannel) {
+        state.policy.forget(previousChannel);
+        if (state.observer.activeChannel() === previousChannel) {
+          state.observer.presence({ active: false, channelId: previousChannel }, Date.now());
+        }
+      }
+      if (details.offline) {
+        if (!previous?.offline) await stopListening(state);
+        state.policy.clear();
+        state.pendingRounds.clear();
+        return;
+      }
+      startListening(state, Date.now());
+      for (const channel of (details.channelIds ?? []).slice(0, 3)) {
+        if (channel !== state.observer.activeChannel()) hintRoster(state, channel, 'room details');
+      }
+    } catch {
+      report(state, '纯数据房间详情查询失败，稍后重试');
+    } finally {
+      state.probing = false;
+    }
+  }
+
+  function refresh() {
+    if (closing || replacing || signal?.aborted) return [];
+    const now = Date.now();
+    const knownRooms = typeof roomIds === 'function' ? roomIds() : roomIds;
+    const enabled = new Set([...knownRooms].filter(id => isEnabled(id)));
+    for (const [id, state] of rooms) {
+      if (enabled.has(id)) continue;
+      rooms.delete(id);
+      state.observer.dispose();
+      void stopListening(state);
+    }
+    const reads = [];
+    for (const id of enabled) {
+      let state = rooms.get(id);
+      if (!state) {
+        state = { id, policy: createRosterRefreshPolicy(), pendingRounds: new Map(), rounds: new Set(), socketEpoch: 0,
+          membershipRevision: 0 };
+        state.observer = createRoomObserver({ roomId: id, ingest, logger, clock, roomIdByLiveId, isEnabled: () => watching(state) });
+        rooms.set(id, state);
+      }
+      state.observer.expire(now);
+      for (const [key, item] of state.pendingRounds) if (now - item.receivedAt > ROUND_TIMEOUT) {
+        state.pendingRounds.delete(key);
+        for (const { round, at } of item.settlements) state.observer.processRound(round, at);
+      }
+      const interval = state.details?.offline ? OFFLINE_INTERVAL : state.observer.activeChannel() ? ACTIVE_INTERVAL : IDLE_INTERVAL;
+      if (!state.lastProfile || now - state.lastProfile >= interval) reads.push(readProfile(state));
+      startListening(state, now);
+      for (const channel of state.policy.channels()) void readRoster(state, channel);
+    }
+    return reads;
+  }
+
+  function resetRooms() {
+    for (const state of rooms.values()) state.observer.dispose();
+    rooms.clear();
+    roomIdByLiveId.clear();
+  }
+
+  function close() {
+    if (closing) return closing;
+    clearInterval(timer);
+    signal?.removeEventListener('abort', abort);
+    resetRooms();
+    closing = worker.close();
+    return closing;
+  }
+  const abort = () => { void close().catch(() => {}); };
+
+  function configure(nextCookies) {
+    return worker.call('configure', { cookie: nextCookies.map(({ name, value }) => name + '=' + value).join('; ') });
+  }
+
+  try {
+    await configure(currentCookies);
+    signal?.throwIfAborted();
+    signal?.addEventListener('abort', abort, { once: true });
+    await Promise.all(refresh());
+    signal?.throwIfAborted();
+    timer = setInterval(refresh, 1000);
+    return {
+      close, refresh,
+      async resolveRoom(input) {
+        if (!input.profileUrl) {
+          try {
+            const details = readRoomDetails(await worker.call('profile', { room: input.roomId }));
+            if (details?.ownerId && details.name) return { roomId: input.roomId, anchor: details.name,
+              ownerId: details.ownerId, avatarUrl: details.avatarUrl, broadcasting: details.broadcasting };
+          } catch { /* Fall back to verification for unresolved rooms. */ }
+          finally {
+            if (!rooms.has(input.roomId)) await worker.call('stop', { room: input.roomId }).catch(() => {});
+          }
+        }
+        return resolveRoomInBrowser(input, { cookies: currentCookies, executablePath });
+      },
+      async replaceCookies(nextCookies, save) {
+        replacing = true;
+        try {
+          await configure(nextCookies);
+          signal?.throwIfAborted();
+          save();
+          currentCookies = nextCookies;
+        } catch (error) {
+          if (!signal?.aborted) {
+            await configure(currentCookies).catch(() => onFatal?.(new Error('恢复原抖音 Cookie 采集会话失败')));
+          }
+          throw error;
+        } finally {
+          resetRooms();
+          replacing = false;
+          refresh();
+        }
+      },
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

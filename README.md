@@ -1,16 +1,16 @@
 # 抖音连麦监控
 
-免登录监控主播之间的跨直播间连麦。从普通连麦或 PK 开始时发送一条 ntfy 通知，同一场转为 PK 或继续下一轮时将新事件写入历史。启动后首次看到已经在进行的连麦时，通知会标明「连麦已在进行」。
+监控主播之间的跨直播间连麦。从普通连麦或 PK 开始时发送一条 ntfy 通知，同一场转为 PK 或继续下一轮时将新事件写入历史。启动后首次看到已经在进行的连麦时，通知会标明「连麦已在进行」。
 
 默认同时监控 `926248861661`、`812195156626`、`114687942812`。通知会显示「我方主播」和每位已识别的「对方主播」。网页为每个监控主播显示头像和连麦状态。确认开播时，头像会显示高亮环和「直播」标签。连麦时显示当前对方主播。卡片根据抖音提供的时间字段显示倒计时或已进行时长，缺少数据时显示「计时未获取」。抖音确认直播已结束时，卡片显示「未开播」。尚未确认状态时显示「等待观测」。「查看历史」可筛选该直播间的连麦记录和逐轮 PK 结算。比分缺失显示「未获取」，实际零分显示 `0`。
 
-确认下播后，监控关闭直播页，约每 5 分钟重新打开一次以检查是否开播。主播在两次检查之间开播时，监控页会在下一次检查确认后更新。
+配置 Cookie 后，默认由一个 Go 采集进程通过 HTTP 查询房间状态和连麦名单，并通过 WebSocket 接收在播房间的实时消息。纯数据采集无需渲染页面或下载直播视频。确认下播后关闭该房间的消息连接，约每 5 分钟复查一次开播状态。
 
-在播时，如果抖音网页已经取得当前房间的连麦名单，但名单暂时无法确认已连接的跨房主播，监控会在原页面最多补查 3 次。页面持续收到可解码的直播消息或有效的连麦名单时会保留。约 1 分钟没有这两类信号时，监控重新打开页面检查。
+在播未连麦时约每 8 秒检查房间状态。连麦期间优先使用完整成员推送，缺少可信的名单更新时约每 8 秒复查名单。同一频道开始新一轮 PK 时也会重新确认成员。比分消息不会单独触发名单查询。
 
 每张主播卡片的「监控」开关可以单独暂停或恢复采集。页首「总开关」可暂停所有采集，重新开启时按各主播的开关设置恢复。开关状态和历史保存在同一个 SQLite 数据库。暂停期间仍可打开直播间和查看历史。
 
-在「监控主播」右侧点击「添加主播」，输入抖音号、抖音网页主页链接或直播间链接。抖音号最多 16 个字符，支持字母、数字、下划线和点。纯数字直播间 ID 也可输入。新增项保存在 SQLite，重启后仍可使用。抖音直播间返回验证码页时，监控会保存房间标识并显示「等待观测」，直到抖音提供主播资料。
+在「监控主播」右侧点击「添加主播」，输入抖音号、抖音网页主页链接或直播间链接。抖音号最多 16 个字符，支持字母、数字、下划线和点。纯数字直播间 ID 也可输入。新增项保存在 SQLite，重启后仍可使用。解析主播主页或核实直连接口无法解析的房间时，应用按需临时启动无头 Chromium。抖音直播间返回验证码页时，监控会保存房间标识并显示「等待观测」，直到抖音提供主播资料。
 
 ## 容器运行
 
@@ -24,6 +24,7 @@ HISTORY_PORT=8080
 # NTFY_TOKEN=tk_your_publish_token
 # DOYIN_ROOMS=926248861661,812195156626,114687942812
 # DOYIN_COOKIE='cookie_name=value; another_cookie=value'
+# DOUYIN_TRANSPORT=browser
 ```
 
 ```bash
@@ -43,14 +44,18 @@ docker build -t douyin-cohost-monitor:local .
 
 ## 本地开发
 
-需要 Node.js 24、npm 和 Chromium。Linux 上安装 Chromium 时可用 `npx playwright install --with-deps --only-shell chromium` 补齐系统依赖。Windows PowerShell 可运行：
+需要 Node.js 24 和 npm，编译采集器需要 Go 1.26 或更新版本。使用浏览器回退模式或通过主播主页添加监控时，还需要无头 Chromium。Linux 上可用 `npx playwright install --with-deps --only-shell chromium` 补齐系统依赖。Windows PowerShell 可运行以下命令。
 
 ```powershell
 npm.cmd ci
-npx.cmd playwright install --only-shell chromium
+npm.cmd run build:collector
 npm.cmd test
 npm.cmd run preview
 ```
+
+采集器编译到 `data/bin/douyin-collector`，Windows 下文件名带 `.exe`。便携式 Go 可通过 `GO_EXECUTABLE` 指定 `go` 可执行文件。若已构建二进制，可通过 `DOUYIN_COLLECTOR_PATH` 指定它的路径。需要使用浏览器功能时，再运行 `npx.cmd playwright install --only-shell chromium`。
+
+在仓库根目录执行 `go -C collector test ./...` 可单独运行 Go 采集器测试。
 
 打开 [本地历史页](http://127.0.0.1:8080/)。预览会访问公开直播间，使用模拟 ntfy 和独立的 `data/preview/history.sqlite3`，只监听本机。按 `Ctrl+C` 停止。端口占用时可先设置 `$env:PORT = '8081'`。
 
@@ -62,6 +67,8 @@ npm.cmd start
 ```
 
 本地数据库在 `data/history.sqlite3`，可通过 `DATA_DIR` 指定其他目录。`PORT` 默认 `8080`。可选的 `CHROMIUM_EXECUTABLE_PATH` 用来指定其他已安装的 Chromium 程序。
+
+默认 `DOUYIN_TRANSPORT=auto`。有 Cookie 时使用纯数据采集，恢复访客模式时切换到浏览器采集，重新保存 Cookie 后切回纯数据。首次使用访客模式前需安装 Chromium。可设置 `DOUYIN_TRANSPORT=direct` 或 `DOUYIN_TRANSPORT=browser` 固定方式；Compose 用户修改后执行 `docker compose up -d`。
 
 ## 配置抖音 Cookie
 
@@ -77,11 +84,11 @@ DOYIN_COOKIE='cookie_name=value; another_cookie=value'
 
 修改环境变量后需要重启本地服务，Compose 部署时用 `docker compose up -d --build` 应用。网页保存的设置优先于环境变量，包括网页明确选择的访客模式。
 
-配置的 Cookie 在打开直播间前加入 Chromium 会话，作用域为 `live.douyin.com`。登录后的 Cookie 可以代表你的账号，请保护环境变量和监控数据目录。如果 Cookie 过期，可以在网页里换新值。
+配置的 Cookie 用于向抖音读取直播数据，保存新值会重新建立采集会话。登录后的 Cookie 可以代表你的账号，请保护环境变量和监控数据目录。如果 Cookie 过期，可以在网页里换新值。
 
 ## 实现与验收
 
-- `src/main.mjs` 启动服务，`src/douyin.mjs` 监听浏览器收到的公开直播信号，`src/douyin-snapshot.mjs` 与 `src/protocol.mjs` 分别解析名单和实时消息。
+- `src/main.mjs` 启动服务，`collector/` 提供 HTTP 和 WebSocket 直连，`src/douyin.mjs` 保留网页验证及浏览器采集兼容模式，`src/douyin-snapshot.mjs` 与 `src/protocol.mjs` 分别解析名单和实时消息。
 - `src/monitor.mjs` 管理连麦状态、SQLite 与推送。`src/history.mjs` 提供历史网页和 API，前端在 `public/`。
 - `test/` 使用合成数据覆盖跨房主播判断、观众互动排除、通知去重、重启与逐轮结算。实测结果在 [免登录直播间检测实测](docs/anonymous-live-validation.md)。
-- 直播数据来自访客网页观察。普通连麦的开始时刻与 ntfy 客户端接收时间还需对照真实样本验收 10 秒目标。当前识别已知 PK 结算，「比拼」作为独立模式的结算信号仍待验证。
+- 普通连麦的开始时刻与 ntfy 客户端接收时间还需对照真实样本验收 10 秒目标。当前识别已知 PK 结算，「比拼」作为独立模式的结算信号仍待验证。

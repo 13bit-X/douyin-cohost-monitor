@@ -14,8 +14,10 @@ const PENDING_MS = 60 * 1000;
 const OFFLINE_RECHECK_MS = 5 * 60 * 1000;
 const OFFLINE_PROBE_WINDOW_MS = 20_000;
 const LIVE_SIGNAL_TIMEOUT_MS = 60_000;
+const PLAYBACK_SIGNAL_TIMEOUT_MS = 20_000;
 const ROSTER_REFRESH_MS = 5000;
 const ROSTER_RETRY_WINDOW_MS = 20_000;
+const UNUSED_COLLECTION_RESOURCES = ['Image', 'Font'];
 
 export function parseDouyinCookies(header) {
   const value = header?.trim().replace(/^cookie:\s*/i, '');
@@ -42,6 +44,26 @@ export function parseDouyinCookies(header) {
 function firstParty(url) {
   return (url.protocol === 'https:' || url.protocol === 'wss:') &&
     (url.hostname === 'douyin.com' || url.hostname.endsWith('.douyin.com'));
+}
+
+async function limitCollectionResources(context, page) {
+  const session = await context.newCDPSession(page);
+  session.on('Fetch.requestPaused', ({ requestId, request, resourceType }) => {
+    const url = new URL(request.url);
+    // The HTML player loads a bundled MP4 separately from the live stream.
+    // Blocking the live stream itself prevents the page from fetching the cohost roster.
+    const block = UNUSED_COLLECTION_RESOURCES.includes(resourceType) ||
+      (resourceType === 'Media' && url.hostname.endsWith('.douyinstatic.com') &&
+        url.pathname.startsWith('/obj/douyin-pc-web/') && url.pathname.endsWith('.mp4'));
+    void (block ? session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
+      : session.send('Fetch.continueRequest', { requestId })).catch(() => {});
+  });
+  await session.send('Fetch.enable', {
+    patterns: [
+      ...UNUSED_COLLECTION_RESOURCES.map(resourceType => ({ resourceType })),
+      { resourceType: 'Media', urlPattern: 'https://*.douyinstatic.com/obj/douyin-pc-web/*.mp4*' },
+    ],
+  });
 }
 
 async function resolveProfile(page, { profileUrl, secUid }) {
@@ -133,12 +155,23 @@ async function resolveRoom(context, { roomId, profileUrl, secUid }) {
   }
 }
 
-function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isEnabled }) {
+export async function resolveRoomInBrowser(input, { cookies = [], executablePath } = {}) {
+  const browser = await chromium.launch({ headless: true, executablePath, args: ['--mute-audio'] });
+  try {
+    const context = await browser.newContext({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai' });
+    if (cookies.length) await context.addCookies(cookies);
+    return await resolveRoom(context, input);
+  } finally {
+    await browser.close();
+  }
+}
+
+export function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isEnabled }) {
   let details;
   let active;
   let disposed = false;
   let lastPresenceAt = 0;
-  let watchStartedAt;
+  let watchStartedAt = Date.now();
   const verified = new Map();
   const pending = new Map();
   let settlementSequence = 0;
@@ -160,11 +193,11 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     });
   }
 
-  function processRound(round, at) {
+  function processRound(round, at, waitForRoster = false) {
     const hostSession = verified.get(round.channelId);
     const roundAt = timestampMs(round.at, at) ?? at;
     const matchesRoom = !round.sourceRoomId || round.sourceRoomId === details?.liveRoomId;
-    if (matchesRoom && hostSession && (round.type === 'settlement' || active === round.channelId)) {
+    if (!waitForRoster && matchesRoom && hostSession && (round.type === 'settlement' || active === round.channelId)) {
       const participants = hostSession.participants.map(person => {
         const profile = round.participants?.find(candidate => candidate.id === person.id);
         return profile ? {
@@ -191,7 +224,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
       lastPresenceAt = at;
       active = undefined;
       publish({ type: 'presence', active: false, channelId: snapshot.channelId, at });
-      return;
+      return true;
     }
     const participants = snapshot.participants;
     const own = participants.find(person => person.liveRoomId === details?.liveRoomId &&
@@ -220,6 +253,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     for (const [, entry] of waiting) {
       if (entry.round.type === 'settlement') processRound(entry.round, entry.at);
     }
+    return true;
   }
 
   function setDetails(next, at) {
@@ -227,6 +261,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     const switched = details && details.liveRoomId !== next.liveRoomId;
     if (switched) {
       presence({ active: false, channelId: active }, at);
+      if (roomIdByLiveId.get(details.liveRoomId) === roomId) roomIdByLiveId.delete(details.liveRoomId);
       verified.clear();
       for (const [key, { round }] of pending) {
         if (round.sourceRoomId !== next.liveRoomId) pending.delete(key);
@@ -273,29 +308,40 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     }
   }
 
+  function processLink(ordinary, at) {
+    const eventAt = timestampMs(ordinary.at, at) ?? at;
+    if (ordinary.sourceRoomId === details?.liveRoomId) {
+      if (ordinary.active || ordinary.channelId === active) return presence(ordinary, eventAt);
+    } else {
+      const last = pendingPresence.get(ordinary.sourceRoomId);
+      if (!last || eventAt >= last.at) {
+        pendingPresence.set(ordinary.sourceRoomId, { ordinary, at: eventAt });
+        if (pendingPresence.size > 5) pendingPresence.delete(pendingPresence.keys().next().value);
+      }
+    }
+  }
+
   function processMessages(messages, at) {
     if (messages.length) lastMessageAt = Math.max(lastMessageAt, at);
     for (const message of messages) {
       const ordinary = decodeLinkMessage(message);
-      if (ordinary) {
-        const eventAt = timestampMs(ordinary.at, at) ?? at;
-        if (ordinary.sourceRoomId === details?.liveRoomId) {
-          if (ordinary.active || ordinary.channelId === active) presence(ordinary, eventAt);
-        } else {
-          const last = pendingPresence.get(ordinary.sourceRoomId);
-          if (!last || eventAt >= last.at) {
-            pendingPresence.set(ordinary.sourceRoomId, { ordinary, at: eventAt });
-            if (pendingPresence.size > 5) pendingPresence.delete(pendingPresence.keys().next().value);
-          }
-        }
-      }
+      if (ordinary) processLink(ordinary, at);
       const round = decodeBattle(message);
       if (round) processRound(round, at);
     }
   }
 
+  function expire(now) {
+    for (const [key, entry] of pending) if (now - entry.at > PENDING_MS) pending.delete(key);
+    for (const [key, entry] of verified) {
+      if (active !== key && now - entry.at > CHANNEL_HISTORY_MS) verified.delete(key);
+    }
+  }
+
   let page;
   let opening;
+  let playbackPaused = false;
+  let changingPlayback;
   let lastMessageAt = 0;
   let lastPushAt = 0;
   let lastActiveRosterAt = 0;
@@ -393,6 +439,8 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
       return;
     }
     page = next;
+    playbackPaused = false;
+    changingPlayback = undefined;
     watchStartedAt = Date.now();
     lastMessageAt = 0;
     lastPushAt = 0;
@@ -404,6 +452,10 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     attach(next);
     await previous?.close().catch(() => {});
     if (!watching()) return;
+    await limitCollectionResources(context, next).catch(error => {
+      if (next === page && watching()) diagnostic('启用采集资源过滤失败', error);
+    });
+    if (next !== page || !watching()) return;
     const response = await next.goto(roomUrl(roomId), { waitUntil: 'domcontentloaded', timeout: 18_000 })
       .catch(error => {
         if (next === page) throw error;
@@ -437,6 +489,36 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
     });
   }
 
+  function updatePlayback(now) {
+    const pause = Boolean(active && lastActiveRosterAt &&
+      now - Math.max(lastActiveRosterAt, lastMessageAt) < PLAYBACK_SIGNAL_TIMEOUT_MS);
+    if (pause === playbackPaused || changingPlayback) return;
+    const tab = page;
+    changingPlayback = tab.evaluate(async pauseVideo => {
+      const marker = 'data-collection-paused';
+      const videos = [...document.querySelectorAll('video')];
+      if (pauseVideo) {
+        for (const video of videos) {
+          if (video.paused || video.ended) continue;
+          video.pause();
+          video.setAttribute(marker, '');
+        }
+      } else {
+        await Promise.allSettled(videos.filter(video => video.hasAttribute(marker)).map(async video => {
+          await video.play();
+          video.removeAttribute(marker);
+        }));
+      }
+      return videos.some(video => video.hasAttribute(marker));
+    }, pause).then(paused => {
+      if (tab === page) playbackPaused = paused;
+    }).catch(error => {
+      if (tab === page && watching()) diagnostic('切换采集页视频播放失败', error);
+    }).finally(() => {
+      if (tab === page) changingPlayback = undefined;
+    });
+  }
+
   function check(context) {
     if (!watching()) return;
     const now = Date.now();
@@ -446,10 +528,7 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
       if (page || now < nextOfflineProbeAt) return;
       nextOfflineProbeAt = now + OFFLINE_RECHECK_MS;
     }
-    for (const [key, entry] of pending) if (now - entry.at > PENDING_MS) pending.delete(key);
-    for (const [key, entry] of verified) {
-      if (active !== key && now - entry.at > CHANNEL_HISTORY_MS) verified.delete(key);
-    }
+    expire(now);
     let reason;
     if (!page || page.isClosed()) {
       reason = nextOfflineProbeAt === undefined ? '启动或页面关闭' : '下播复查';
@@ -466,16 +545,20 @@ function createRoomObserver({ roomId, roomIdByLiveId, ingest, logger, clock, isE
         else disconnectedAt = Date.now();
       }).finally(() => { opening = undefined; });
     }
-    if (!opening && page && !page.isClosed()) refreshRoster(now);
+    if (!opening && page && !page.isClosed()) {
+      updatePlayback(now);
+      refreshRoster(now);
+    }
     return opening;
   }
 
   function dispose() {
     disposed = true;
+    if (details && roomIdByLiveId.get(details.liveRoomId) === roomId) roomIdByLiveId.delete(details.liveRoomId);
     closePage();
   }
 
-  return { check, dispose };
+  return { check, dispose, expire, setDetails, presence, processLink, processRound, activeChannel: () => active };
 }
 
 export async function observeDouyin({

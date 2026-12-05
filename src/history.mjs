@@ -110,7 +110,7 @@ async function addRoom(request, response, { monitor, logger, onMonitoringChanged
     return;
   }
   if (room === undefined) {
-    sendJson(response, request.method, 503, { error: '监控浏览器尚未就绪，请稍后重试' });
+    sendJson(response, request.method, 503, { error: '采集器尚未就绪，请稍后重试' });
     return;
   }
   if (!room) {
@@ -158,7 +158,7 @@ export function createHistoryServer({
     try {
       const update = replaceCookies?.(cookies, () => cookieSettings.save(header.trim(), cookies));
       if (!update) {
-        sendJson(response, request.method, 503, { error: '监控浏览器尚未就绪，请稍后重试' });
+        sendJson(response, request.method, 503, { error: '采集器尚未就绪，请稍后重试' });
         return;
       }
       await update;

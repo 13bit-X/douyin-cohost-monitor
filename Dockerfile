@@ -1,7 +1,16 @@
+FROM golang:1.26-bookworm AS collector-build
+
+WORKDIR /collector
+COPY collector/go.mod collector/go.sum ./
+RUN go mod download
+COPY collector/ ./
+RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /out/douyin-collector .
+
 FROM node:24-bookworm-slim
 
 ENV NODE_ENV=production \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    DOUYIN_COLLECTOR_PATH=/usr/local/bin/douyin-collector \
     DATA_DIR=/app/data \
     PORT=8080
 
@@ -15,6 +24,7 @@ RUN npm ci --omit=dev \
 
 COPY src ./src
 COPY public ./public
+COPY --from=collector-build /out/douyin-collector /usr/local/bin/douyin-collector
 USER node
 EXPOSE 8080
 VOLUME ["/app/data"]

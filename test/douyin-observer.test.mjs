@@ -16,16 +16,29 @@ async function observe(t) {
   const events = [];
   const warnings = [];
   const requests = [];
+  const playback = [];
+  const resourceSessions = [];
   let failOpen = false;
   const browser = new EventEmitter();
   browser.close = async () => {};
   browser.newContext = async () => ({
+    async newCDPSession() {
+      const session = new EventEmitter();
+      session.commands = [];
+      session.send = async (method, params) => { session.commands.push({ method, params }); };
+      resourceSessions.push(session);
+      return session;
+    },
     async newPage() {
       const page = new EventEmitter();
       let closed = false;
       page.close = async () => { closed = true; };
       page.isClosed = () => closed;
       page.evaluate = async (_fetch, endpoint) => {
+        if (typeof endpoint === 'boolean') {
+          playback.push(endpoint);
+          return endpoint;
+        }
         requests.push(endpoint);
         return true;
       };
@@ -63,8 +76,35 @@ async function observe(t) {
     'https://live.douyin.com/webcast/room/web/enter/?web_rid=' + roomId,
     { data: { data: [{ id_str: liveRoomId, owner_user_id_str: '123', status, linker_map: linkerMap }] } },
   );
-  return { advance, events, pages, report, reportStatus, requests, warnings, failNavigation: value => { failOpen = value; } };
+  return { advance, events, pages, playback, report, reportStatus, requests, resourceSessions, warnings,
+    failNavigation: value => { failOpen = value; } };
 }
+
+test('采集页拦截图片、字体和静态播放器视频，保留直播流和数据接口', async t => {
+  const { resourceSessions } = await observe(t);
+  const [session] = resourceSessions;
+  assert.equal(session.commands[0].method, 'Fetch.enable');
+  assert.ok(session.commands[0].params.patterns.some(pattern => pattern.resourceType === 'Image'));
+  assert.ok(session.commands[0].params.patterns.some(pattern => pattern.resourceType === 'Media' && pattern.urlPattern));
+
+  const pause = (requestId, resourceType, url) => {
+    session.emit('Fetch.requestPaused', { requestId, resourceType, request: { url } });
+  };
+  pause('static-video', 'Media', 'https://lf-douyin-pc-web.douyinstatic.com/obj/douyin-pc-web/intro.mp4?v=1');
+  pause('native-live', 'Media', 'https://example.test/play.mp4?id=123');
+  pause('stream-fetch', 'Fetch', 'https://example.test/live.flv?quality=low');
+  pause('cover', 'Image', 'https://example.test/image');
+  pause('font', 'Font', 'https://example.test/font.otf');
+  pause('room-api', 'Fetch', 'https://live.douyin.com/webcast/room/web/enter/?video=movie.flv');
+  assert.deepEqual(session.commands.slice(1).map(command => [command.method, command.params.requestId]), [
+    ['Fetch.failRequest', 'static-video'],
+    ['Fetch.continueRequest', 'native-live'],
+    ['Fetch.continueRequest', 'stream-fetch'],
+    ['Fetch.failRequest', 'cover'],
+    ['Fetch.failRequest', 'font'],
+    ['Fetch.continueRequest', 'room-api'],
+  ]);
+});
 
 test('确认下播后关闭页面，按五分钟复查，确认开播后恢复在播检查', async t => {
   const { advance, events, pages, reportStatus, requests, warnings, failNavigation } = await observe(t);
@@ -148,6 +188,34 @@ test('持续在播时首份同房名单尚未连麦，会在原页面补查并�
   assert.deepEqual(requests, [rosterUrl]);
   await report(rosterUrl, { status_code: 0, data: { user: [owner, host('456', '99999')] } });
   assert.deepEqual(events.findLast(event => event.type === 'presence').participants.map(person => person.id), ['123', '456']);
+  assert.equal(pages.length, 1);
+});
+
+test('有效跨房名单到达后暂停视频，信号不足或连麦结束时恢复播放', async t => {
+  const { advance, events, pages, playback, report, reportStatus, requests } = await observe(t);
+  const roster = { status_code: 0, data: { user: [['123', liveRoomId], ['456', '99999']].map(([id, liveId]) => ({
+    user: { id_str: id, own_room: { room_ids_str: [liveId] } },
+    link_status: 2,
+    content: { linkmic_content: {} },
+  })) } };
+  await reportStatus(2, { 1: '555' });
+  await advance(5000);
+  assert.deepEqual(playback, []);
+
+  await report(rosterUrl, roster);
+  await advance(5000);
+  assert.deepEqual(playback, [true]);
+  assert.deepEqual(requests, [rosterUrl]);
+  await advance(15_000);
+  assert.deepEqual(playback, [true, false]);
+
+  await report(rosterUrl, roster);
+  await advance(5000);
+  assert.deepEqual(playback, [true, false, true]);
+  await report(rosterUrl, { status_code: 0, data: { user: [] } });
+  await advance(5000);
+  assert.deepEqual(playback, [true, false, true, false]);
+  assert.equal(events.findLast(event => event.type === 'presence')?.active, false);
   assert.equal(pages.length, 1);
 });
 

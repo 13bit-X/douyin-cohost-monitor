@@ -3,6 +3,8 @@ import { resolve } from 'node:path';
 import { createMonitor } from './monitor.mjs';
 import { createHistoryServer } from './history.mjs';
 import { observeDouyin } from './douyin.mjs';
+import { observeDouyinDirect } from './douyin-direct.mjs';
+import { observeDouyinAuto } from './douyin-transport.mjs';
 import { createCookieSettings } from './douyin-cookie-settings.mjs';
 import { parseRoomInput } from './douyin-room.mjs';
 
@@ -20,13 +22,15 @@ function config(env, dryRun) {
   }
   const port = Number(env.PORT || 8080);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 无效');
+  const transport = env.DOUYIN_TRANSPORT?.trim() || 'auto';
+  if (!['auto', 'direct', 'browser'].includes(transport)) throw new Error('DOUYIN_TRANSPORT 必须是 auto、direct 或 browser');
   const directory = resolve(env.DATA_DIR || 'data', ...(dryRun ? ['preview'] : []));
   mkdirSync(directory, { recursive: true });
   return {
     rooms, ntfyTopic, ntfyToken: dryRun ? undefined : env.NTFY_TOKEN?.trim(), port,
     host: dryRun ? '127.0.0.1' : env.HOST?.trim() || '0.0.0.0',
     databasePath: resolve(directory, 'history.sqlite3'), cookiePath: resolve(directory, 'douyin-cookie.json'),
-    executablePath: env.CHROMIUM_EXECUTABLE_PATH
+    executablePath: env.CHROMIUM_EXECUTABLE_PATH, workerPath: env.DOUYIN_COLLECTOR_PATH, transport,
   };
 }
 
@@ -44,12 +48,12 @@ async function main() {
     } : {})
   });
   const shutdown = new AbortController();
-  let browser;
+  let collector;
   const server = createHistoryServer({
-    monitor, onMonitoringChanged: () => browser?.refresh(),
-    resolveRoom: input => browser?.resolveRoom(input),
+    monitor, onMonitoringChanged: () => collector?.refresh(),
+    resolveRoom: input => collector?.resolveRoom(input),
     cookieSettings,
-    replaceCookies: (cookies, save) => browser?.replaceCookies(cookies, save),
+    replaceCookies: (cookies, save) => collector?.replaceCookies(cookies, save),
   });
   let listening = false;
   let closing;
@@ -68,7 +72,7 @@ async function main() {
       shutdown.abort();
       clearInterval(retry);
       const results = await Promise.allSettled([
-        browser?.close(),
+        collector?.close(),
         listening ? new Promise(accept => server.close(accept)) : undefined,
         sending
       ]);
@@ -94,11 +98,13 @@ async function main() {
     });
     retry = setInterval(flush, 1000);
     flush();
-    browser = await observeDouyin({
+    const observe = { auto: observeDouyinAuto, browser: observeDouyin, direct: observeDouyinDirect }[settings.transport];
+    collector = await observe({
       roomIds: monitor.roomIds,
       isEnabled: monitor.isEnabled,
       clock: monitor.douyinClock,
       executablePath: settings.executablePath,
+      workerPath: settings.workerPath,
       cookies: cookieSettings.cookies,
       signal: shutdown.signal,
       onFatal(error) {
@@ -113,9 +119,10 @@ async function main() {
       }
     });
     if (shutdown.signal.aborted) return;
-    browser.refresh();
+    collector.refresh();
     if (dryRun) console.info('本地预览已启用，ntfy 通知使用模拟响应。');
-    console.info('监控 %d 个抖音直播间，历史网页端口 %d', [...monitor.roomIds()].length, settings.port);
+    console.info('监控 %d 个抖音直播间，采集方式 %s，历史网页端口 %d',
+      [...monitor.roomIds()].length, collector.mode ?? settings.transport, settings.port);
   } catch (error) {
     await close();
     if (error.name !== 'AbortError') throw error;
