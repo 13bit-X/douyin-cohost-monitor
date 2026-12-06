@@ -95,6 +95,7 @@ test('本机时钟偏快时仍按先后接收 HTTP 名单和上游时间的加�
 });
 
 test('首次名单尚未校时，时钟校准后的开场回补与待连接成员均不触发提醒', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
   const sent = [];
   const monitor = createMonitor({ databasePath: ':memory:', logger: {},
     getNotificationSettings: () => ({ enabled: true, serverUrl: 'https://ntfy.example/', topic: 'roster-fixture' }),
@@ -119,6 +120,7 @@ test('首次名单尚未校时，时钟校准后的开场回补与待连接成�
   await monitor.flush();
   assert.equal(sent.length, 1);
   show(baseAt - 1000, recovered, { ...guest, linkStatus: 2 });
+  t.mock.timers.tick(4000);
   await monitor.flush();
   assert.equal(sent.length, 2);
   assert.equal(sent[1].title, '主播加入连麦');
@@ -126,6 +128,7 @@ test('首次名单尚未校时，时钟校准后的开场回补与待连接成�
 });
 
 test('入场时间未知时只更新卡片和历史，后续确认中途加入再提醒', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
   const sent = [];
   const monitor = createMonitor({ databasePath: ':memory:', rooms: ['12345'], logger: {},
     getNotificationSettings: () => ({ enabled: true, serverUrl: 'https://ntfy.example/', topic: 'roster-fixture' }),
@@ -148,6 +151,7 @@ test('入场时间未知时只更新卡片和历史，后续确认中途加入�
   assert.deepEqual(monitor.listRooms()[0].peers.map(peer => peer.id), ['30']);
   assert.equal(sent.length, 1);
   apply(17_000, [self, { ...joined, joinedAt: baseAt + 6500 }]);
+  t.mock.timers.tick(4000);
   await monitor.flush();
   assert.equal(sent.length, 2);
   assert.equal(sent[1].title, '主播加入连麦');

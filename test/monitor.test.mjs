@@ -559,6 +559,7 @@ test('发送结果未知时保留状态，后续刷新不发送第二条通知',
 });
 
 test('只提醒当前名单确认的中途加入，同批合发并忽略回补、乱序和 PK 事件', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
   const { monitor, messages } = setup(t);
   const host = { id: '1', name: '合成主播甲', liveRoomId: '9001' };
   const peer = { id: '2', name: '合成主播乙' };
@@ -589,6 +590,10 @@ test('只提醒当前名单确认的中途加入，同批合发并忽略回补�
   presence(7, [peer, { ...joined[0], name: '已改名', joinedAt: ORIGIN + 6500 }, joined[1],
     { ...recovered, joinedAt: ORIGIN + 6500 }, { ...returned, joinedAt: ORIGIN + 6500 },
     { ...uncalibrated, joinedAt: ORIGIN + 6500 }]);
+  t.mock.timers.tick(3999);
+  await monitor.flush();
+  assert.equal(messages.length, 1);
+  t.mock.timers.tick(1);
   await Promise.all([monitor.flush(), monitor.flush()]);
   assert.deepEqual(messages.map(m => m.body.title), ['普通连麦开始', '主播加入连麦']);
   assert.equal(messages[1].body.message, '「合成主播丙」、「合成主播丁」加入了「合成主播甲」的连麦。');
@@ -600,6 +605,7 @@ test('只提醒当前名单确认的中途加入，同批合发并忽略回补�
 });
 
 test('从新加入主播的房间率先确认时，提醒仍描述同一场连麦', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
   const { monitor, messages } = setup(t);
   const host = { id: '1', name: '甲' };
   const peer = { id: '2', name: '乙' };
@@ -609,12 +615,213 @@ test('从新加入主播的房间率先确认时，提醒仍描述同一场连�
     at: ORIGIN + 2000, participants: [host, peer, guest] }));
   monitor.ingest(event('presence', { active: true, anchorId: host.id,
     at: ORIGIN + 3000, participants: [host, peer, guest] }));
+  t.mock.timers.tick(4000);
   await monitor.flush();
   assert.deepEqual(messages.map(m => m.body.title), ['普通连麦开始', '主播加入连麦']);
   assert.equal(messages[1].body.message, '「丙」加入了当前连麦。');
 });
 
+test('不同直播间确认的同场加入共用固定四秒窗口，到期时开启下一批', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
+  const { monitor, messages } = setup(t);
+  const host = { id: '1', name: '甲' };
+  const peer = { id: '2', name: '乙' };
+  const first = { id: '3', name: '丙', joinedAt: ORIGIN + 1000 };
+  const second = { id: '4', name: '丁', joinedAt: ORIGIN + 4000 };
+  const next = { id: '5', name: '戊', joinedAt: ORIGIN + 5000 };
+  const show = (roomId, anchor, ...members) => monitor.ingest(event('presence', {
+    roomId, anchorId: anchor.id, anchor: anchor.name, at: Date.now(), active: true,
+    participants: [host, peer, ...members],
+  }));
+
+  show('1001', host);
+  await monitor.flush();
+  t.mock.timers.tick(1000);
+  show('1001', host, first);
+  t.mock.timers.tick(3000);
+  show('1002', peer, first, second);
+  t.mock.timers.tick(999);
+  await monitor.flush();
+  assert.equal(messages.length, 1);
+
+  t.mock.timers.tick(1);
+  show('1001', host, first, second, next);
+  await monitor.flush();
+  assert.equal(messages.length, 2);
+  assert.match(messages[1].body.message, /「丙」、「丁」加入了/);
+  assert.doesNotMatch(messages[1].body.message, /「戊」/);
+
+  t.mock.timers.tick(4000);
+  await monitor.flush();
+  assert.equal(messages.length, 3);
+  assert.match(messages[2].body.message, /^「戊」加入了/);
+  assert.equal(monitor.listSessions().length, 1);
+});
+
+test('发送前用最新可信名单排除离场主播，无人在场或连麦结束时跳过通知', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
+  const { monitor, messages } = setup(t);
+  const host = { id: '1', name: '甲' };
+  const peer = { id: '2', name: '乙' };
+  const first = { id: '3', name: '丙', joinedAt: ORIGIN + 1000 };
+  const second = { id: '4', name: '丁', joinedAt: ORIGIN + 1000 };
+  const shortStay = { id: '5', name: '戊', joinedAt: ORIGIN + 6000 };
+  const ended = { id: '6', name: '己', joinedAt: ORIGIN + 11_000 };
+  const show = (...members) => monitor.ingest(event('presence', {
+    anchorId: host.id, at: Date.now(), active: true, participants: [host, peer, ...members],
+  }));
+
+  show();
+  await monitor.flush();
+  t.mock.timers.tick(1000);
+  show(first, second);
+  t.mock.timers.tick(3000);
+  show(first);
+  t.mock.timers.tick(1000);
+  await monitor.flush();
+  assert.equal(messages.length, 2);
+  assert.match(messages[1].body.message, /^「丙」加入了/);
+  assert.doesNotMatch(messages[1].body.message, /「丁」/);
+
+  t.mock.timers.tick(1000);
+  show(first, shortStay);
+  t.mock.timers.tick(3000);
+  show(first);
+  t.mock.timers.tick(1000);
+  await monitor.flush();
+  assert.equal(messages.length, 2);
+
+  t.mock.timers.tick(1000);
+  show(first, ended);
+  t.mock.timers.tick(3000);
+  monitor.ingest(event('presence', { active: false, at: Date.now() }));
+  t.mock.timers.tick(1000);
+  await monitor.flush();
+  assert.equal(messages.length, 2);
+});
+
+test('首个确认房间的主播已离场时，通知使用仍在场的监控房间', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
+  const { monitor, messages } = setup(t);
+  const host = { id: '1', name: '甲', liveRoomId: '9001' };
+  const peer = { id: '2', name: '乙' };
+  const first = { id: '3', name: '丙', joinedAt: ORIGIN + 1000, liveRoomId: '9003' };
+  const second = { id: '4', name: '丁', joinedAt: ORIGIN + 2000 };
+  const show = (roomId, anchor, at, rosterAt, ...members) => monitor.ingest(event('presence', {
+    roomId, anchorId: anchor.id, anchor: anchor.name, at: ORIGIN + at, rosterAt: ORIGIN + rosterAt, active: true,
+    participants: [host, peer, ...members],
+  }));
+
+  monitor.ingest(event('profile', { roomId: '1003', anchorId: first.id }));
+  show('1001', host, 0, 0);
+  await monitor.flush();
+  t.mock.timers.tick(1500);
+  show('1003', first, 1400, 1000, first);
+  t.mock.timers.tick(1000);
+  show('1001', host, 2200, 2000, first, second);
+  t.mock.timers.tick(1000);
+  monitor.ingest(event('presence', { roomId: '1003', active: false, at: ORIGIN + 2100, rosterAt: ORIGIN + 2200 }));
+  t.mock.timers.tick(2000);
+  await monitor.flush();
+
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1].body.message, '「丁」加入了当前连麦。');
+  assert.equal(messages[1].body.click, 'snssdk1128://webcast_room?id=9001');
+  assert.equal(messages[1].body.actions[0].url, 'https://live.douyin.com/1001');
+});
+
+test('跨房间时钟估计变化时按上游时间采用最新名单', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
+  const { monitor, messages } = setup(t);
+  const host = { id: '1', name: '甲' };
+  const peer = { id: '2', name: '乙' };
+  const guest = { id: '3', name: '丙', joinedAt: ORIGIN + 900 };
+  const show = (roomId, anchorId, at, rosterAt, ...members) => monitor.ingest(event('presence', {
+    roomId, anchorId, at: ORIGIN + at, rosterAt: ORIGIN + rosterAt,
+    active: true, participants: [host, peer, ...members],
+  }));
+
+  show('1001', host.id, 0, 0);
+  await monitor.flush();
+  t.mock.timers.tick(2300);
+  show('1001', host.id, 2200, 1000, guest);
+  t.mock.timers.tick(200);
+  show('1002', peer.id, 2100, 1250);
+  t.mock.timers.tick(3800);
+  await monitor.flush();
+
+  assert.equal(messages.length, 1);
+});
+
+test('恢复监控后等待重新确认名单再处理待发加入通知', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
+  const { monitor, messages } = setup(t);
+  const host = { id: '1', name: '甲' };
+  const peer = { id: '2', name: '乙' };
+  const guest = { id: '3', name: '丙', joinedAt: ORIGIN + 1000 };
+  const show = (...members) => monitor.ingest(event('presence', {
+    anchorId: host.id, at: Date.now(), active: true, participants: [host, peer, ...members],
+  }));
+
+  show();
+  await monitor.flush();
+  t.mock.timers.tick(1000);
+  show(guest);
+  monitor.setMonitoringEnabled(false);
+  t.mock.timers.tick(10_000);
+  monitor.setMonitoringEnabled(true);
+  await monitor.flush();
+  assert.equal(messages.length, 1);
+
+  show();
+  await monitor.flush();
+  assert.equal(messages.length, 1);
+});
+
+test('HTTP 429 后再次按在场名单筛选，重试期间确认的主播另起一批', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
+  const attempts = [];
+  const { monitor } = setup(t, {
+    async fetchImpl(_url, { body }) {
+      attempts.push(JSON.parse(body));
+      if (attempts.length === 2) return new Response(null, { status: 429, headers: { 'Retry-After': '10' } });
+      return new Response(null, { status: 200 });
+    },
+  });
+  const host = { id: '1', name: '甲' };
+  const peer = { id: '2', name: '乙' };
+  const first = { id: '3', name: '丙', joinedAt: ORIGIN + 1000 };
+  const second = { id: '4', name: '丁', joinedAt: ORIGIN + 1000 };
+  const next = { id: '5', name: '戊', joinedAt: ORIGIN + 6000 };
+  const show = (...members) => monitor.ingest(event('presence', {
+    anchorId: host.id, at: Date.now(), active: true, participants: [host, peer, ...members],
+  }));
+
+  show();
+  await monitor.flush();
+  t.mock.timers.tick(1000);
+  show(first, second);
+  t.mock.timers.tick(4000);
+  await monitor.flush();
+  assert.equal(attempts.length, 2);
+  assert.match(attempts[1].message, /^「丙」、「丁」加入了/);
+
+  t.mock.timers.tick(1000);
+  show(second, next);
+  t.mock.timers.tick(4000);
+  await monitor.flush();
+  assert.equal(attempts.length, 3);
+  assert.match(attempts[2].message, /^「戊」加入了/);
+
+  t.mock.timers.tick(5000);
+  await monitor.flush();
+  assert.equal(attempts.length, 4);
+  assert.match(attempts[3].message, /^「丁」加入了/);
+  assert.doesNotMatch(attempts[3].message, /「丙」|「戊」/);
+});
+
 test('旧通知表迁移保留开场投递状态，加入队列和 UID 去重在重启后继续生效', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
   const dir = await mkdtemp(join(tmpdir(), 'douyin-join-test-'));
   const databasePath = join(dir, 'monitor.sqlite');
   const open = () => setup(t, { databasePath, rooms: ['1001'] });
@@ -660,12 +867,21 @@ test('旧通知表迁移保留开场投递状态，加入队列和 UID 去重在
   await state.monitor.close();
 
   state = open();
-  present(5, []);
-  present(6, [{ ...guest, joinedAt: ORIGIN + 5500 }, { ...baselineGuest, joinedAt: ORIGIN + 5500 }]);
+  t.mock.timers.tick(4000);
+  await state.monitor.flush();
+  assert.equal(state.messages.length, 0);
+
+  present(5, [baselineGuest, guest]);
   await state.monitor.flush();
   assert.deepEqual(state.messages.map(m => m.body.title), ['主播加入连麦']);
   assert.match(state.messages[0].body.message, /升级后加入/);
   assert.equal(state.monitor.listSessions()[0].notificationStatus, 'sent');
+
+  present(6, []);
+  present(7, [{ ...guest, joinedAt: ORIGIN + 6500 }]);
+  t.mock.timers.tick(4000);
+  await state.monitor.flush();
+  assert.equal(state.messages.length, 1);
 
   await state.monitor.close();
   const interim = new DatabaseSync(databasePath);

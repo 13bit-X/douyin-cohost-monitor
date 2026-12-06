@@ -6,8 +6,13 @@ import { douyinId } from './douyin-snapshot.mjs';
 
 const MAX_HISTORY_ROWS = 500;
 const MAX_CONCURRENT_NOTIFICATIONS = 3;
+const JOIN_NOTIFICATION_WINDOW_MS = 4000;
 const CLOCK_SAMPLE_MAX_AGE = 5 * 60_000;
 export const ROOM_HISTORY_RETENTION_DAYS = 30;
+
+const CLEAR_CURRENT_NOTIFICATION_ROSTERS = `UPDATE notification_rosters
+  SET current_members = NULL, current_observed_at = NULL, current_roster_at = NULL
+  WHERE current_members IS NOT NULL AND session_id IN (SELECT id FROM sessions WHERE ended_at IS NULL)`;
 
 const asId = (value) => value == null ? '' : String(value).trim();
 const asName = (value) => typeof value === 'string' ? value.trim() : '';
@@ -91,26 +96,28 @@ function broadcasterName(person) {
   return `「主播 ${person.id}」`;
 }
 
-function notificationPayload(event, kind, joined = []) {
+function notificationLinks(event, source) {
+  const entryId = event.entryId || event.roomId;
+  const webUrl = entryId ? roomUrl(entryId) : null;
+  const liveRoomId = douyinId(source?.liveRoomId);
+  if (!liveRoomId) return webUrl ? { click: webUrl } : {};
+  return {
+    click: `snssdk1128://webcast_room?id=${liveRoomId}`,
+    ...(webUrl ? { actions: [{ action: 'view', label: '打开网页版', url: webUrl }] } : {}),
+  };
+}
+
+function notificationPayload(event, kind) {
   const participants = sessionParticipants(event);
   const source = participants.find(person => isSourceAnchor(event, person));
   const anchor = broadcasterName({ name: event.anchor || source?.name, roomId: event.roomId });
   const counterparts = participants.filter(person => !isSourceAnchor(event, person)).map(broadcasterName);
   const subject = counterparts.length ? `${anchor}与${counterparts.join('、')}` : anchor;
-  const webUrl = roomUrl(event.entryId || event.roomId);
-  const liveRoomId = douyinId(source?.liveRoomId);
-  const payload = {
+  return {
     title: event.ongoing ? '连麦已在进行' : `${kind}开始`,
     message: event.ongoing ? `${subject}的${kind}已在进行。` : `${subject}开始${kind}。`,
-    click: liveRoomId ? `snssdk1128://webcast_room?id=${liveRoomId}` : webUrl,
+    ...notificationLinks(event, source),
   };
-  if (joined.length) {
-    payload.title = '主播加入连麦';
-    const cohost = joined.some(person => isSourceAnchor(event, person)) ? '当前连麦' : `${anchor}的连麦`;
-    payload.message = `${joined.map(broadcasterName).join('、')}加入了${cohost}。`;
-  }
-  if (liveRoomId) payload.actions = [{ action: 'view', label: '打开网页版', url: webUrl }];
-  return payload;
 }
 
 function mergeScores(previous, updates) {
@@ -258,10 +265,23 @@ function createSchema(db) {
       db.exec(`ALTER TABLE notification_members ADD COLUMN first_seen_at INTEGER;
         DELETE FROM notification_rosters;`);
     }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('notification_rosters') WHERE name = 'current_members'").get()) {
+      db.exec(`ALTER TABLE notification_rosters ADD COLUMN current_members TEXT;
+        ALTER TABLE notification_rosters ADD COLUMN current_observed_at INTEGER;`);
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('notification_rosters') WHERE name = 'current_roster_at'").get()) {
+      db.exec('ALTER TABLE notification_rosters ADD COLUMN current_roster_at INTEGER');
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('notifications') WHERE name = 'join_deadline'").get()) {
+      db.exec(`ALTER TABLE notifications ADD COLUMN join_deadline INTEGER;
+        ALTER TABLE notifications ADD COLUMN join_candidates TEXT;
+        UPDATE notifications SET status = 'skipped' WHERE kind = 'join' AND status = 'pending';`);
+    }
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS notifications_opening ON notifications(session_id) WHERE kind = 'opening';
       CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session_id);
       CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(status, available_at);
       UPDATE notifications SET status = 'unknown' WHERE status = 'sending';
+      ${CLEAR_CURRENT_NOTIFICATION_ROSTERS};
       COMMIT;`);
   } catch (error) {
     db.exec('ROLLBACK');
@@ -276,6 +296,11 @@ export function createMonitor({
   const db = new DatabaseSync(databasePath);
   const douyinClock = createDouyinClock();
   createSchema(db);
+  // Upstream time orders calibrated observations across rooms. Use local time when either lacks it.
+  const newerRosterObservation = `CASE
+    WHEN current_roster_at IS NOT NULL AND :rosterAt IS NOT NULL AND current_roster_at != :rosterAt
+      THEN current_roster_at < :rosterAt
+    ELSE current_observed_at IS NULL OR current_observed_at <= :at END`;
   const queries = {
     addedRooms: db.prepare('SELECT room_id FROM added_rooms ORDER BY rowid'),
     addRoom: db.prepare('INSERT OR IGNORE INTO added_rooms VALUES (?)'),
@@ -335,6 +360,8 @@ export function createMonitor({
       ON CONFLICT(session_id, room_id) DO UPDATE SET anchor = excluded.anchor
       WHERE excluded.anchor != ''`),
     session: db.prepare('SELECT * FROM sessions WHERE id = ?'),
+    sessionActiveRooms: db.prepare(`SELECT r.room_id, o.owner_id FROM room_status r
+      LEFT JOIN room_owners o USING (room_id) WHERE r.session_id = ? ORDER BY r.room_id`),
     activeSession: db.prepare('SELECT * FROM sessions WHERE channel_id = ? AND ended_at IS NULL'),
     historicalSession: db.prepare(`SELECT * FROM sessions WHERE channel_id = ? AND ended_at >= ?
       AND COALESCE(started_at, first_seen_at) <= ? ORDER BY ended_at, id LIMIT 1`),
@@ -347,17 +374,33 @@ export function createMonitor({
     upsertRound: db.prepare(`INSERT INTO rounds VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(channel_id, mode, battle_id) DO UPDATE SET
       started_at = excluded.started_at, settled_at = excluded.settled_at, scores = excluded.scores`),
-    notificationRoster: db.prepare('SELECT baseline_at, last_at FROM notification_rosters WHERE session_id = ?'),
-    saveNotificationRoster: db.prepare(`INSERT INTO notification_rosters VALUES (?, ?, ?)
-      ON CONFLICT(session_id) DO UPDATE SET last_at = excluded.last_at`),
+    notificationRoster: db.prepare('SELECT baseline_at, last_at, current_roster_at FROM notification_rosters WHERE session_id = ?'),
+    saveNotificationRoster: db.prepare(`INSERT INTO notification_rosters(session_id, baseline_at, last_at)
+      VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET last_at = excluded.last_at`),
+    saveCurrentNotificationRoster: db.prepare(`UPDATE notification_rosters
+      SET current_members = :members, current_observed_at = :at, current_roster_at = :rosterAt
+      WHERE session_id = :sessionId AND ${newerRosterObservation}`),
+    removeCurrentNotificationMember: db.prepare(`UPDATE notification_rosters
+      SET current_members = (SELECT json_group_array(value) FROM json_each(current_members) WHERE value != :uid),
+        current_observed_at = :at, current_roster_at = :rosterAt
+      WHERE session_id = :sessionId AND current_members IS NOT NULL AND ${newerRosterObservation}`),
     notificationMember: db.prepare('SELECT first_seen_at FROM notification_members WHERE session_id = ? AND uid = ?'),
     observeNotificationMember: db.prepare('INSERT OR IGNORE INTO notification_members VALUES (?, ?, ?)'),
     resolveNotificationMember: db.prepare(`INSERT INTO notification_members(session_id, uid) VALUES (?, ?)
       ON CONFLICT(session_id, uid) DO UPDATE SET first_seen_at = NULL`),
     enqueue: db.prepare('INSERT INTO notifications (session_id, kind, status, payload, available_at) VALUES (?, ?, ?, ?, ?)'),
-    ready: db.prepare(`SELECT id, payload FROM notifications WHERE status = 'pending' AND available_at <= ?
-      ORDER BY available_at, id LIMIT 1`),
-    claim: db.prepare("UPDATE notifications SET status = 'sending' WHERE id = ? AND status = 'pending'"),
+    enqueueJoin: db.prepare(`INSERT INTO notifications (session_id, kind, status, payload, available_at, join_deadline, join_candidates)
+      VALUES (?, 'join', 'pending', ?, ?, ?, ?)`),
+    openJoinBatch: db.prepare(`SELECT id, join_candidates FROM notifications
+      WHERE session_id = ? AND join_deadline > ? AND status = 'pending' ORDER BY id DESC LIMIT 1`),
+    updateJoinBatch: db.prepare('UPDATE notifications SET join_candidates = ? WHERE id = ?'),
+    ready: db.prepare(`SELECT n.id, n.session_id, n.payload, n.join_candidates, r.current_members, s.ended_at
+      FROM notifications n JOIN sessions s ON s.id = n.session_id
+      LEFT JOIN notification_rosters r ON r.session_id = s.id
+      WHERE n.status = 'pending' AND n.available_at <= ?
+        AND (n.kind = 'opening' OR r.current_members IS NOT NULL OR s.ended_at IS NOT NULL)
+      ORDER BY n.available_at, n.id LIMIT 1`),
+    claim: db.prepare("UPDATE notifications SET status = 'sending', join_deadline = NULL WHERE id = ? AND status = 'pending'"),
     finish: db.prepare('UPDATE notifications SET status = ?, available_at = ? WHERE id = ?'),
     replaceNotificationUrl: db.prepare(`UPDATE notifications
       SET payload = CASE WHEN json_extract(payload, '$.click') = :oldUrl
@@ -590,7 +633,15 @@ export function createMonitor({
 
   function setMonitoringEnabled(enabled) {
     if (enabled === monitoringEnabled) return enabled;
-    queries.setMonitoring.run(Number(enabled));
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      queries.setMonitoring.run(Number(enabled));
+      if (!enabled) db.exec(CLEAR_CURRENT_NOTIFICATION_ROSTERS);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
     monitoringEnabled = enabled;
     if (!enabled) {
       liveRooms.clear();
@@ -626,6 +677,11 @@ export function createMonitor({
   function setRoom(event, previous, sessionId) {
     queries.setRoomStatus.run(event.roomId, event.anchor || previous?.anchor || '', sessionId, event.at);
     if (previous?.session_id != null && previous.session_id !== sessionId) {
+      if (event.type === 'presence') {
+        const uid = douyinId(event.anchorId || queries.owner.get(event.roomId)?.owner_id);
+        if (uid) queries.removeCurrentNotificationMember.run({ sessionId: previous.session_id, at: event.at,
+          rosterAt: asTime(event.rosterAt), uid });
+      }
       queries.endSession.run(event.at, previous.session_id, previous.session_id);
     }
     return true;
@@ -664,20 +720,21 @@ export function createMonitor({
     if (!members.length) return;
     const at = event.rosterAt === undefined ? event.at : asTime(event.rosterAt);
     const roster = queries.notificationRoster.get(session.id);
+    if (at != null && at < Math.max(roster?.last_at ?? -Infinity, roster?.current_roster_at ?? -Infinity)) return;
     if (!roster) {
       for (const person of members) queries.resolveNotificationMember.run(session.id, douyinId(person.id));
-      if (at != null) {
-        const latestAt = asTime(event.rosterLatestAt) ?? at;
-        queries.saveNotificationRoster.run(session.id, Math.max(at, latestAt), at);
-      }
-      return;
+      if (at == null) return;
+      const latestAt = asTime(event.rosterLatestAt) ?? at;
+      queries.saveNotificationRoster.run(session.id, Math.max(at, latestAt), at);
     }
+    queries.saveCurrentNotificationRoster.run({ sessionId: session.id, at: event.at, rosterAt: at,
+      members: JSON.stringify(members.map(person => douyinId(person.id))) });
+    if (!roster) return;
     if (at == null) {
       // A future join time cannot establish which stay this uncalibrated observation saw.
       for (const person of members) queries.observeNotificationMember.run(session.id, douyinId(person.id), null);
       return;
     }
-    if (at < roster.last_at) return;
     queries.saveNotificationRoster.run(session.id, roster.baseline_at, at);
 
     const joined = [];
@@ -696,10 +753,23 @@ export function createMonitor({
         joined.push({ id: uid, name: asName(person.name), roomId: asId(person.roomId) });
       }
     }
-    if (joined.length && getNotificationSettings().enabled) {
-      const payload = JSON.stringify(notificationPayload(event, session.kind, joined));
-      queries.enqueue.run(session.id, 'join', 'pending', payload, Date.now());
+    if (joined.length && getNotificationSettings().enabled) enqueueJoinBatch(session.id, event, joined);
+  }
+
+  function enqueueJoinBatch(sessionId, event, joined) {
+    const now = Date.now();
+    const open = queries.openJoinBatch.get(sessionId, now);
+    if (open) {
+      const batch = JSON.parse(open.join_candidates);
+      batch.members.push(...joined);
+      queries.updateJoinBatch.run(JSON.stringify(batch), open.id);
+      return;
     }
+    const source = sessionParticipants(event).find(person => isSourceAnchor(event, person));
+    const anchor = { id: event.anchorId || source?.id, name: event.anchor || source?.name, roomId: event.roomId };
+    const payload = { title: '主播加入连麦', ...notificationLinks(event, source) };
+    const deadline = now + JOIN_NOTIFICATION_WINDOW_MS;
+    queries.enqueueJoin.run(sessionId, JSON.stringify(payload), deadline, deadline, JSON.stringify({ anchor, members: joined }));
   }
 
   function ingestPresence(event, previous) {
@@ -860,6 +930,36 @@ export function createMonitor({
     }
   }
 
+  function joinNotificationPayload(notification) {
+    if (notification.ended_at != null) return null;
+    const { anchor, members } = JSON.parse(notification.join_candidates);
+    const present = new Set(JSON.parse(notification.current_members));
+    const joined = members.filter(person => present.has(person.id));
+    if (!joined.length) return null;
+
+    let payload = JSON.parse(notification.payload);
+    const anchorLeft = anchor.id && !present.has(anchor.id);
+    if (anchorLeft) {
+      const participants = JSON.parse(queries.session.get(notification.session_id).participants)
+        .filter(person => present.has(person.id));
+      let links = {};
+      for (const room of queries.sessionActiveRooms.all(notification.session_id)) {
+        const source = participants.find(person => room.owner_id ? person.id === room.owner_id : person.roomId === room.room_id);
+        if (!source) continue;
+        links = notificationLinks({ roomId: room.room_id, entryId: entries.get(room.room_id) }, source);
+        break;
+      }
+      if (!links.click) {
+        const source = participants.find(person => person.roomId || person.liveRoomId);
+        if (source) links = notificationLinks(source, source);
+      }
+      payload = { title: payload.title, ...links };
+    }
+    const cohost = anchorLeft || joined.some(person => samePerson(anchor, person))
+      ? '当前连麦' : `${broadcasterName(anchor)}的连麦`;
+    return JSON.stringify({ ...payload, message: `${joined.map(broadcasterName).join('、')}加入了${cohost}。` });
+  }
+
   function flush() {
     const settings = getNotificationSettings();
     if (!settings.enabled || closed || !monitoringEnabled) return Promise.resolve();
@@ -867,6 +967,13 @@ export function createMonitor({
     while (publications.size < MAX_CONCURRENT_NOTIFICATIONS && (next = queries.ready.get(Date.now()))) {
       const { id } = next;
       if (queries.claim.run(id).changes === 0) continue;
+      if (next.join_candidates) {
+        next.payload = joinNotificationPayload(next);
+        if (!next.payload) {
+          queries.finish.run('skipped', Date.now(), id);
+          continue;
+        }
+      }
       const request = publish(next, settings).then((result) => {
         queries.finish.run(result.status, result.at, id);
       }).finally(() => { publications.delete(request); });

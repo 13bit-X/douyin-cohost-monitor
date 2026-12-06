@@ -84,7 +84,7 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
       if (active && snapshot.channelId && active !== snapshot.channelId) return;
       lastPresenceAt = at;
       active = undefined;
-      publish({ type: 'presence', active: false, channelId: snapshot.channelId, at });
+      publish({ type: 'presence', active: false, channelId: snapshot.channelId, at, rosterAt: rosterTime?.at ?? null });
       return true;
     }
     const participants = snapshot.participants;
