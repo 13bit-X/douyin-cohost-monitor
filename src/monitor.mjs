@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { readAvatar } from './douyin-avatar.mjs';
 import { roomUrl } from './douyin-room.mjs';
@@ -90,7 +91,7 @@ function notificationPayload(event, kind) {
   const anchor = broadcasterName({ name: event.anchor || source?.name, roomId: event.roomId });
   const counterparts = participants.filter(person => !isSourceAnchor(event, person)).map(broadcasterName);
   const subject = counterparts.length ? `${anchor}与${counterparts.join('、')}` : anchor;
-  const webUrl = roomUrl(event.roomId);
+  const webUrl = roomUrl(event.entryId || event.roomId);
   const liveRoomId = douyinId(source?.liveRoomId);
   const payload = {
     title: event.ongoing ? '连麦已在进行' : `${kind}开始`,
@@ -158,6 +159,14 @@ function createSchema(db) {
       owner_id TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS room_owners_owner ON room_owners(owner_id);
+    CREATE TABLE IF NOT EXISTS room_entries (
+      room_id TEXT PRIMARY KEY,
+      entry_id TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS room_config_entries (
+      entry_id TEXT PRIMARY KEY,
+      room_id TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS monitoring_control (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
@@ -175,6 +184,16 @@ function createSchema(db) {
       PRIMARY KEY(session_id, room_id)
     );
     CREATE INDEX IF NOT EXISTS session_rooms_room ON session_rooms(room_id, session_id);
+    INSERT OR IGNORE INTO room_owners
+      SELECT r.room_id, MIN(person.value ->> '$.id')
+      FROM session_rooms r JOIN sessions s ON s.id = r.session_id, json_each(s.participants) person
+      WHERE NOT EXISTS (SELECT 1 FROM room_owners o WHERE o.room_id = r.room_id)
+        AND person.value ->> '$.roomId' = r.room_id
+        AND typeof(person.value ->> '$.id') = 'text'
+        AND (person.value ->> '$.id') GLOB '[1-9]*'
+        AND (person.value ->> '$.id') NOT GLOB '*[^0-9]*'
+        AND length(person.value ->> '$.id') <= 25
+      GROUP BY r.room_id HAVING COUNT(DISTINCT person.value ->> '$.id') = 1;
     CREATE TABLE IF NOT EXISTS rounds (
       session_id INTEGER NOT NULL REFERENCES sessions(id),
       channel_id TEXT NOT NULL,
@@ -222,6 +241,9 @@ export function createMonitor({
       WHERE r.purge_at IS NOT NULL AND EXISTS (SELECT 1 FROM session_rooms s WHERE s.room_id = r.room_id)
       ORDER BY r.purge_at DESC, r.room_id`),
     deleteRoomHistory: db.prepare('DELETE FROM session_rooms WHERE room_id = ?'),
+    hasRoomHistory: db.prepare('SELECT 1 FROM session_rooms WHERE room_id = ? LIMIT 1'),
+    unverifiedHistory: db.prepare(`SELECT DISTINCT r.room_id FROM session_rooms r
+      WHERE NOT EXISTS (SELECT 1 FROM room_owners o WHERE o.room_id = r.room_id)`),
     deleteRoomOwner: db.prepare('DELETE FROM room_owners WHERE room_id = ?'),
     deleteRoomProfile: db.prepare('DELETE FROM room_profiles WHERE room_id = ?'),
     deleteRoomStatus: db.prepare('DELETE FROM room_status WHERE room_id = ?'),
@@ -231,8 +253,13 @@ export function createMonitor({
         WHERE other.session_id = r.session_id AND other.room_id != r.room_id AND removed.room_id IS NULL
       ))`),
     roomsByOwner: db.prepare('SELECT room_id FROM room_owners WHERE owner_id = ?'),
-    setOwner: db.prepare(`INSERT INTO room_owners VALUES (?, ?)
-      ON CONFLICT(room_id) DO UPDATE SET owner_id = excluded.owner_id WHERE owner_id != excluded.owner_id`),
+    owner: db.prepare('SELECT owner_id FROM room_owners WHERE room_id = ?'),
+    setOwner: db.prepare('INSERT OR IGNORE INTO room_owners VALUES (?, ?)'),
+    entries: db.prepare('SELECT room_id, entry_id FROM room_entries'),
+    setEntry: db.prepare(`INSERT INTO room_entries VALUES (?, ?)
+      ON CONFLICT(room_id) DO UPDATE SET entry_id = excluded.entry_id`),
+    configEntry: db.prepare('SELECT room_id FROM room_config_entries WHERE entry_id = ?'),
+    addConfigEntry: db.prepare('INSERT OR IGNORE INTO room_config_entries VALUES (?, ?)'),
     monitoring: db.prepare('SELECT enabled FROM monitoring_control WHERE id = 1'),
     setMonitoring: db.prepare(`INSERT INTO monitoring_control VALUES (1, ?)
       ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled`),
@@ -273,6 +300,12 @@ export function createMonitor({
       ORDER BY available_at, session_id LIMIT 1`),
     claim: db.prepare("UPDATE notifications SET status = 'sending' WHERE session_id = ? AND status = 'pending'"),
     finish: db.prepare('UPDATE notifications SET status = ?, available_at = ? WHERE session_id = ?'),
+    replaceNotificationUrl: db.prepare(`UPDATE notifications
+      SET payload = CASE WHEN json_extract(payload, '$.click') = :oldUrl
+        THEN json_set(payload, '$.click', :newUrl) ELSE json_set(payload, '$.actions[0].url', :newUrl) END
+      WHERE status IN ('pending', 'sending')
+        AND session_id IN (SELECT session_id FROM session_rooms WHERE room_id = :roomId)
+        AND (json_extract(payload, '$.click') = :oldUrl OR json_extract(payload, '$.actions[0].url') = :oldUrl)`),
     histories: db.prepare(`SELECT s.*, n.status AS notification_status FROM sessions s
       JOIN notifications n ON n.session_id = s.id WHERE (? = '' OR EXISTS (
         SELECT 1 FROM session_rooms r WHERE r.session_id = s.id AND r.room_id = ?
@@ -292,33 +325,103 @@ export function createMonitor({
   const liveBattles = new Map();
   const historicalAvatars = new Map();
   const availability = new Map();
+  const entryStates = new Map();
+  const entries = new Map(queries.entries.all().map(row => [row.room_id, row.entry_id]));
+  const unverifiedHistory = new Set(queries.unverifiedHistory.all().map(row => row.room_id));
   const pausedRooms = new Set(queries.pausedRooms.all().map(room => room.room_id));
   const removedIds = new Set(queries.removedRooms.all().map(room => room.room_id));
-  const configuredIds = new Set([...(configuredRooms ?? []), ...queries.addedRooms.all().map(room => room.room_id)]
-    .filter(id => !removedIds.has(id)));
+  const addedIds = queries.addedRooms.all().map(room => room.room_id);
+  const currentEntries = new Map();
+  for (const [roomId, entryId] of entries) {
+    if (!currentEntries.has(entryId) || !removedIds.has(roomId)) currentEntries.set(entryId, roomId);
+  }
+  const configuredIds = new Set([...addedIds, ...(configuredRooms ?? []).map(entryId => {
+    const existing = queries.configEntry.get(entryId);
+    if (existing) return existing.room_id;
+    const roomId = addedIds.includes(entryId) && !entries.has(entryId)
+      ? entryId : currentEntries.get(entryId) ?? entryId;
+    queries.addConfigEntry.run(entryId, roomId);
+    return roomId;
+  })].filter(id => !removedIds.has(id)));
   let monitoringEnabled = queries.monitoring.get()?.enabled !== 0;
   let closed = false;
 
-  function addRoom({ roomId, anchor, ownerId, avatarUrl, broadcasting, pending }) {
+  const unverifiedSessions = [...unverifiedHistory].map(id => queries.roomStatus.get(id))
+    .filter(room => room?.session_id != null);
+  if (unverifiedSessions.length) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const room of unverifiedSessions) {
+        setRoom({ roomId: room.room_id, at: room.last_seen_at }, room, null);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  function getRoomEntry(roomId) {
+    return {
+      entryId: entries.get(roomId) ?? roomId,
+      ownerId: queries.owner.get(roomId)?.owner_id ?? null,
+      ...(unverifiedHistory.has(roomId) ? { identityUnverified: true } : {}),
+    };
+  }
+
+  function configuredEntry(entryId) {
+    return [...configuredIds].find(id => !unverifiedHistory.has(id) && (entries.get(id) ?? id) === entryId);
+  }
+
+  function setEntryState(roomId, state) {
+    if (!configuredIds.has(roomId)) return;
+    if (state) entryStates.set(roomId, state);
+    else entryStates.delete(roomId);
+    if (state === 'mismatch') {
+      liveRooms.delete(roomId);
+      availability.delete(roomId);
+    }
+  }
+
+  function addRoom({ roomId: entryId, anchor, ownerId, avatarUrl, broadcasting, pending }) {
     const at = Date.now();
     purgeRemovedRooms(at);
     const knownRooms = ownerId ? queries.roomsByOwner.all(ownerId) : [];
-    const existing = configuredIds.has(roomId) ? roomId : knownRooms
-      .find(room => configuredIds.has(room.room_id))?.room_id;
-    const removed = removedIds.has(roomId) ? roomId : knownRooms
-      .find(room => removedIds.has(room.room_id))?.room_id;
-    roomId = existing || removed || roomId;
+    const current = configuredEntry(entryId);
+    const sameOwner = knownRooms.find(room => configuredIds.has(room.room_id))?.room_id;
+    const existing = sameOwner ?? current;
+    const currentOwner = current && getRoomEntry(current).ownerId;
+    if (!existing && !ownerId && [...unverifiedHistory].some(id => (entries.get(id) ?? id) === entryId)) {
+      return { status: 422, error: '暂时无法核实新监控的主播 UID，请稍后重试' };
+    }
+    if (current && ((sameOwner && sameOwner !== current) || (ownerId && currentOwner && currentOwner !== ownerId))) {
+      return { error: '此入口已用于另一位主播，请先更新原监控的采集入口' };
+    }
+    const removed = knownRooms.find(room => removedIds.has(room.room_id))?.room_id ??
+      (removedIds.has(entryId) && !queries.hasRoomHistory.get(entryId) && !getRoomEntry(entryId).ownerId
+        ? entryId : undefined);
+    let roomId = existing ?? removed ?? entryId;
+    if (!existing && !removed) {
+      while (configuredIds.has(roomId) || removedIds.has(roomId) || entries.has(roomId) ||
+             queries.owner.get(roomId) || queries.hasRoomHistory.get(roomId)) {
+        roomId = randomUUID().replaceAll('-', '').slice(0, 16);
+      }
+    }
+    const previousEntry = getRoomEntry(roomId).entryId;
+    const bindEntry = !existing && previousEntry !== entryId;
     db.exec('BEGIN IMMEDIATE');
     try {
       if (!existing) queries.addRoom.run(roomId);
       if (removedIds.has(roomId)) queries.restoreRoom.run(roomId);
       if (ownerId) queries.setOwner.run(roomId, ownerId);
+      if (bindEntry) queries.setEntry.run(roomId, entryId);
       if (anchor) queries.setProfile.run(roomId, anchor, readAvatar(avatarUrl) ?? null, at);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
       throw error;
     }
+    if (bindEntry) entries.set(roomId, entryId);
     removedIds.delete(roomId);
     configuredIds.add(roomId);
     if (!availability.has(roomId) && isEnabled(roomId) && typeof broadcasting === 'boolean') {
@@ -326,6 +429,40 @@ export function createMonitor({
     }
     if (existing) return { roomId, anchor: anchor || queries.profile.get(roomId)?.anchor || '', duplicate: true };
     return { roomId, anchor: anchor ?? '', ...(pending ? { pending: true } : {}) };
+  }
+
+  function updateRoomEntry(roomId, { roomId: entryId, ownerId, anchor, avatarUrl, broadcasting }) {
+    if (!configuredIds.has(roomId)) return { status: 404, error: '这个直播间未配置监控' };
+    const current = getRoomEntry(roomId);
+    if (!current.ownerId) {
+      return { status: 409, error: '原监控缺少已核实的主播 UID。请保留旧历史，并通过「添加主播」新建监控' };
+    }
+    if (!ownerId) return { status: 422, error: '暂时无法核实新入口的主播 UID，请稍后重试' };
+    if (current.ownerId !== ownerId) return { status: 409, error: '新入口属于另一位主播，请检查抖音号或直播间链接' };
+    const usedBy = configuredEntry(entryId);
+    if (usedBy && usedBy !== roomId) return { status: 409, error: '新入口已用于其他监控记录' };
+
+    const at = Date.now();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      queries.setEntry.run(roomId, entryId);
+      if (entryId !== current.entryId) {
+        queries.replaceNotificationUrl.run({ roomId, oldUrl: roomUrl(current.entryId), newUrl: roomUrl(entryId) });
+      }
+      if (anchor) queries.setProfile.run(roomId, anchor, readAvatar(avatarUrl) ?? null, at);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    entries.set(roomId, entryId);
+    entryStates.delete(roomId);
+    if (entryId !== current.entryId) {
+      liveRooms.delete(roomId);
+      availability.delete(roomId);
+    }
+    if (isEnabled(roomId) && typeof broadcasting === 'boolean') setAvailability({ roomId, at }, broadcasting);
+    return { roomId, entryId, anchor: anchor || queries.profile.get(roomId)?.anchor || '' };
   }
 
   function isEnabled(roomId) {
@@ -356,6 +493,7 @@ export function createMonitor({
     const previous = liveRooms.get(roomId);
     liveRooms.delete(roomId);
     availability.delete(roomId);
+    entryStates.delete(roomId);
     forgetBattleIfUnobserved(previous?.channelId);
     return asIso(purgeAt);
   }
@@ -380,6 +518,7 @@ export function createMonitor({
         DELETE FROM rounds WHERE session_id IN (${orphanedSessions});
         DELETE FROM sessions WHERE id IN (${orphanedSessions});
         COMMIT`);
+      for (const { room_id: roomId } of due) unverifiedHistory.delete(roomId);
     } catch (error) {
       db.exec('ROLLBACK');
       throw error;
@@ -554,6 +693,15 @@ export function createMonitor({
       battleId: asId(input.battleId),
     };
     if (!event.roomId || event.at == null || !isEnabled(event.roomId)) return;
+    const { entryId, ownerId, identityUnverified } = getRoomEntry(event.roomId);
+    if (identityUnverified) return;
+    if (event.entryId && event.entryId !== entryId) return;
+    if (ownerId && event.anchorId && event.anchorId !== ownerId) {
+      setEntryState(event.roomId, 'mismatch');
+      return;
+    }
+    if (entryStates.get(event.roomId) === 'mismatch') return;
+    event.entryId = entryId;
     if (event.type === 'profile') {
       if (event.anchorId) queries.setOwner.run(event.roomId, event.anchorId);
       if (event.anchor || event.anchorAvatarUrl) {
@@ -663,6 +811,8 @@ export function createMonitor({
       const endsAt = playing ? battle.endsAt : null;
       return {
         roomId,
+        ...getRoomEntry(roomId),
+        entryState: unverifiedHistory.has(roomId) ? 'unverified' : entryStates.get(roomId) ?? null,
         anchor: profile?.anchor || saved?.anchor || '',
         avatarUrl: profile?.avatar_url ?? historicalAvatars.get(roomId) ?? null,
         enabled: !pausedRooms.has(roomId),
@@ -671,7 +821,11 @@ export function createMonitor({
         live: broadcasting === true,
         channelId: current?.channelId ?? null,
         lastSeenAt: asIso(saved?.last_seen_at),
-        peers: current?.peers ?? [],
+        peers: (current?.peers ?? []).map(person => {
+          if (!person.id || !person.roomId || getRoomEntry(person.roomId).ownerId !== person.id) return person;
+          if (entryStates.get(person.roomId) === 'mismatch') return { ...person, entryId: null };
+          return entries.has(person.roomId) ? { ...person, entryId: entries.get(person.roomId) } : person;
+        }),
         mode: playing ? battle.mode : null,
         timer: endsAt != null
           ? { direction: 'down', target: endsAt }
@@ -693,6 +847,6 @@ export function createMonitor({
   return {
     ingest, flush, listSessions, listRooms, isEnabled, setEnabled, isMonitoringEnabled, setMonitoringEnabled,
     addRoom, removeRoom, purgeRemovedRooms, listRemovedHistoryRooms: () => queries.removedHistoryRooms.all(),
-    roomIds: () => configuredIds.values(), close, douyinClock,
+    roomIds: () => configuredIds.values(), getRoomEntry, updateRoomEntry, setEntryState, close, douyinClock,
   };
 }

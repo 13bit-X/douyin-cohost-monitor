@@ -111,6 +111,8 @@ async function main() {
     collector = await observeDouyinDirect({
       roomIds: monitor.roomIds,
       isEnabled: monitor.isEnabled,
+      getRoomEntry: monitor.getRoomEntry,
+      onEntryState: monitor.setEntryState,
       clock: monitor.douyinClock,
       workerPath: settings.workerPath,
       cookies: cookieSettings.cookies,

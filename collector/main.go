@@ -19,28 +19,33 @@ var roomPattern = regexp.MustCompile(`^(?:[0-9]{1,32}|[A-Za-z0-9_.]{1,16})$`)
 var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,24}$`)
 
 const invalidRequest = "采集请求无效"
+const protocolVersion = 1
 
 type command struct {
-	ID        int    `json:"id"`
-	Action    string `json:"action"`
-	Room      string `json:"room"`
-	Cookie    string `json:"cookie"`
-	LiveID    string `json:"liveId"`
-	ChannelID string `json:"channelId"`
-	AnchorID  string `json:"anchorId"`
+	ID         int    `json:"id"`
+	Action     string `json:"action"`
+	Room       string `json:"room"`
+	EntryID    string `json:"entryId"`
+	Generation uint64 `json:"generation"`
+	Cookie     string `json:"cookie"`
+	LiveID     string `json:"liveId"`
+	ChannelID  string `json:"channelId"`
+	AnchorID   string `json:"anchorId"`
 }
 
 type event struct {
-	Kind      string          `json:"kind"`
-	ID        int             `json:"id,omitempty"`
-	Room      string          `json:"room,omitempty"`
-	Method    string          `json:"method,omitempty"`
-	Payload   []byte          `json:"payload,omitempty"`
-	Connected *bool           `json:"connected,omitempty"`
-	Data      json.RawMessage `json:"data,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	Date      string          `json:"date,omitempty"`
-	Age       string          `json:"age,omitempty"`
+	Kind       string          `json:"kind"`
+	Protocol   int             `json:"protocol,omitempty"`
+	ID         int             `json:"id,omitempty"`
+	Room       string          `json:"room,omitempty"`
+	Generation uint64          `json:"generation,omitempty"`
+	Method     string          `json:"method,omitempty"`
+	Payload    []byte          `json:"payload,omitempty"`
+	Connected  *bool           `json:"connected,omitempty"`
+	Data       json.RawMessage `json:"data,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	Date       string          `json:"date,omitempty"`
+	Age        string          `json:"age,omitempty"`
 }
 
 type room struct {
@@ -79,7 +84,7 @@ func main() {
 func run(input io.Reader, output io.Writer) {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := worker{ctx: ctx, output: json.NewEncoder(output), requests: make(chan struct{}, 12)}
-	w.emit(event{Kind: "ready"})
+	w.emit(event{Kind: "ready", Protocol: protocolVersion})
 	scanner := bufio.NewScanner(input)
 	scanner.Buffer(make([]byte, 16<<10), 128<<10)
 	for scanner.Scan() {
@@ -107,7 +112,11 @@ func (w *worker) handle(cmd command) {
 		w.configure(cmd)
 		return
 	}
-	if !roomPattern.MatchString(cmd.Room) || cmd.Room == "." || cmd.Room == ".." {
+	if !validRoomName(cmd.Room) || cmd.EntryID != "" && !validRoomName(cmd.EntryID) {
+		w.result(cmd.ID, invalidRequest)
+		return
+	}
+	if cmd.Action == "start" && (!idPattern.MatchString(cmd.LiveID) || !idPattern.MatchString(cmd.AnchorID) || cmd.Generation == 0) {
 		w.result(cmd.ID, invalidRequest)
 		return
 	}
@@ -131,11 +140,15 @@ func (w *worker) handle(cmd command) {
 		_ = w.output.Encode(event{Kind: "result", ID: cmd.ID})
 		return
 	}
-	if cmd.Action != "start" && cmd.Action != "profile" && cmd.Action != "roster" {
+	probe := cmd.Action == "verify"
+	if cmd.Action != "start" && cmd.Action != "profile" && cmd.Action != "roster" && !probe {
 		_ = w.output.Encode(event{Kind: "result", ID: cmd.ID, Error: invalidRequest})
 		return
 	}
-	r := current.rooms[cmd.Room]
+	var r *room
+	if !probe {
+		r = current.rooms[cmd.Room]
+	}
 	if r == nil {
 		client, err := douyin.NewClient(current.cookie, douyin.Options{Transport: current.transport})
 		if err != nil {
@@ -144,17 +157,30 @@ func (w *worker) handle(cmd command) {
 		}
 		ctx, cancel := context.WithCancel(current.ctx)
 		r = &room{ctx: ctx, cancel: cancel, client: client, operation: make(chan struct{}, 1)}
-		current.rooms[cmd.Room] = r
+		if !probe {
+			current.rooms[cmd.Room] = r
+		}
 	}
 	if cmd.Action == "start" {
 		if !r.started {
 			r.started = true
-			w.jobs.Go(func() { w.connect(r.ctx, current, r, cmd.Room) })
+			w.jobs.Go(func() { w.connect(r.ctx, current, r, cmd) })
 		}
 		_ = w.output.Encode(event{Kind: "result", ID: cmd.ID})
 		return
 	}
 	w.jobs.Go(func() { w.query(current, r, cmd) })
+}
+
+func validRoomName(name string) bool {
+	return roomPattern.MatchString(name) && name != "." && name != ".."
+}
+
+func (cmd command) entry() string {
+	if cmd.EntryID != "" {
+		return cmd.EntryID
+	}
+	return cmd.Room
 }
 
 func (w *worker) configure(cmd command) {
@@ -187,6 +213,9 @@ func take(ctx context.Context, slot chan struct{}) error {
 }
 
 func (w *worker) query(current *session, r *room, cmd command) {
+	if cmd.Action == "verify" {
+		defer r.cancel()
+	}
 	ctx, cancel := context.WithTimeout(r.ctx, 12*time.Second)
 	defer cancel()
 	answer := event{Kind: "result", ID: cmd.ID}
@@ -204,7 +233,7 @@ func (w *worker) query(current *session, r *room, cmd command) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.current != current || current.rooms[cmd.Room] != r {
+	if w.current != current || cmd.Action != "verify" && current.rooms[cmd.Room] != r {
 		answer = event{Kind: "result", ID: cmd.ID, Error: "采集会话已切换"}
 	}
 	_ = w.output.Encode(answer)
@@ -233,15 +262,16 @@ func (w *worker) publish(current *session, r *room, value event) {
 	}
 }
 
-func (w *worker) connect(ctx context.Context, current *session, r *room, name string) {
+func (w *worker) connect(ctx context.Context, current *session, r *room, cmd command) {
 	send := func(value event) {
-		value.Room = name
+		value.Room = cmd.Room
+		value.Generation = cmd.Generation
 		w.publish(current, r, value)
 	}
 	recent := newReplayWindow()
 	for delay := time.Second; ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
 		opened := time.Now()
-		err := w.listen(ctx, r, name, send, recent)
+		err := w.listen(ctx, r, cmd, send, recent)
 		if ctx.Err() != nil {
 			return
 		}

@@ -21,6 +21,7 @@ RUN mkdir -p /app/data && chown node:node /app/data
 
 COPY src ./src
 COPY public ./public
+COPY package.json ./
 COPY --from=collector-build /out/douyin-collector /usr/local/bin/douyin-collector
 USER node
 EXPOSE 8080

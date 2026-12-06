@@ -48,7 +48,7 @@ test('未识别到主播资料或遇到重定向时提供对应的添加指引',
   }), { constructor: RoomVerificationError, message: /Cookie 设置/ });
 });
 
-test('先查房间详情并清理临时会话，资料缺失时才请求网页', async t => {
+test('先用独立会话查房间详情，资料缺失时才请求网页', async t => {
   const calls = [];
   let roomDetails = { status_code: 0, data: { data: [{
     id_str: '102', status: 2, owner: { id_str: '101', nickname: '合成主播', avatar_thumb: avatarUrl },
@@ -58,7 +58,7 @@ test('先查房间详情并清理临时会话，资料缺失时才请求网页',
       return {
         async call(action, args) {
           calls.push([action, args]);
-          if (action === 'profile') return roomDetails;
+          if (action === 'verify') return roomDetails;
         },
         async close() {},
       };
@@ -73,9 +73,8 @@ test('先查房间详情并清理临时会话，资料缺失时才请求网页',
   assert.deepEqual(await collector.resolveRoom({ roomId }), {
     roomId, ownerId: '101', anchor: '合成主播', avatarUrl, broadcasting: true,
   });
-  assert.deepEqual(calls, [['configure', { cookie: 'session=synthetic' }], ['profile', { room: roomId }],
-    ['stop', { room: roomId }]]);
+  assert.deepEqual(calls, [['configure', { cookie: 'session=synthetic' }], ['verify', { room: roomId }]]);
   roomDetails = null;
   assert.deepEqual(await collector.resolveRoom({ roomId }), { roomId, pending: true });
-  assert.deepEqual(calls.slice(-3), [['profile', { room: roomId }], ['stop', { room: roomId }], ['fetch']]);
+  assert.deepEqual(calls.slice(-2), [['verify', { room: roomId }], ['fetch']]);
 });

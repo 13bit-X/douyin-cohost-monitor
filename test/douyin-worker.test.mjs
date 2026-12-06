@@ -6,7 +6,7 @@ const fixture = `
 import { createInterface } from 'node:readline';
 const send = packet => process.stdout.write(JSON.stringify(packet) + '\\n');
 process.stdout.write('{"kind":"rea');
-setImmediate(() => process.stdout.write('dy"}\\n'));
+setImmediate(() => process.stdout.write('dy","protocol":1}\\n'));
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, action, cookie } = JSON.parse(line);
   if (action === 'hold') continue;
@@ -27,6 +27,12 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 const startFixture = options => startDouyinWorker({
   workerPath: process.execPath, workerArgs: ['--input-type=module', '-e', fixture], ...options,
+});
+
+test('旧版采集器缺少协议版本时启动失败', async () => {
+  await assert.rejects(startDouyinWorker({
+    workerPath: process.execPath, workerArgs: ['-e', "console.log(JSON.stringify({kind:'ready'}))"],
+  }), /采集器版本不匹配/);
 });
 
 test('纯数据采集器走标准输入和输出，保留大整数及 HTTP 时钟数据', async t => {

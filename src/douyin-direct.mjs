@@ -13,6 +13,7 @@ const ROUND_TIMEOUT = 14_000;
 export async function observeDouyinDirect({
   roomIds, isEnabled = () => true, ingest, clock, cookies = [], workerPath,
   signal, onFatal, logger = console, startWorker = startDouyinWorker, fetchImpl,
+  getRoomEntry = () => null, onEntryState = () => {},
 }) {
   signal?.throwIfAborted();
   const rooms = new Map();
@@ -22,16 +23,25 @@ export async function observeDouyinDirect({
   let closing;
   let replacing = false;
   let timer;
+  let nextSocketGeneration = 0;
+
+  const entryFor = id => getRoomEntry(id)?.entryId ?? id;
 
   function watching(state) {
-    return !closing && !replacing && !signal?.aborted && rooms.get(state.id) === state && isEnabled(state.id);
+    return !closing && !replacing && !signal?.aborted && rooms.get(state.id) === state &&
+      isEnabled(state.id) && entryFor(state.id) === state.entryId;
+  }
+
+  function setEntryState(state, value) {
+    state.entryState = value;
+    onEntryState(state.id, value);
   }
 
   function report(state, stage) {
     const now = Date.now();
     if (!watching(state) || now - (state.lastWarning ?? 0) < 30_000) return;
     state.lastWarning = now;
-    logger.warn('直播间 %s %s', state.id, stage);
+    logger.warn?.('直播间 %s %s', state.id, stage);
   }
 
   function applyClock(result, startedAt) {
@@ -54,9 +64,12 @@ export async function observeDouyinDirect({
     const revision = state.membershipRevision;
     let snapshot;
     try {
-      const result = await worker.call('roster', { room: state.id, liveId: liveRoomId, channelId, anchorId: ownerId },
+      const result = await worker.call('roster', {
+        room: state.id, entryId: state.entryId, liveId: liveRoomId, channelId, anchorId: ownerId,
+      },
         { withMetadata: true });
-      if (!watching(state) || state.details?.liveRoomId !== liveRoomId || state.details.offline) return;
+      if (!watching(state) || state.details?.liveRoomId !== liveRoomId || state.details.ownerId !== ownerId ||
+        state.details.offline) return;
       applyClock(result, at);
       if (state.membershipRevision !== revision) return;
       snapshot = readHostRoster(result.data, state.details, { channelId, liveRoomId }, clock?.now() ?? Date.now());
@@ -87,9 +100,10 @@ export async function observeDouyinDirect({
     return version;
   }
 
-  function onPush({ room, method, payload }) {
+  function onPush({ room, generation, method, payload }) {
     const state = rooms.get(room);
-    if (!state || !watching(state) || state.details?.offline) return;
+    if (!state || !watching(state) || !state.socketGeneration || state.socketGeneration !== generation ||
+      state.details?.broadcasting !== true) return;
     const at = Date.now();
     try {
       const message = { method, payload: Buffer.from(payload, 'base64') };
@@ -132,31 +146,42 @@ export async function observeDouyinDirect({
     }
   }
 
-  function onSocket({ room, connected }) {
+  function onSocket({ room, generation, connected }) {
     const state = rooms.get(room);
-    if (!state || !watching(state) || !state.lastStart || state.details?.broadcasting !== true) return;
-    if (connected && !state.connected) logger.info('直播间 %s 已建立纯数据推送连接', room);
+    if (!state || !watching(state) || !state.socketGeneration || state.socketGeneration !== generation ||
+      state.details?.broadcasting !== true) return;
+    if (connected && !state.connected) logger.info?.('直播间 %s 已建立纯数据推送连接', room);
     state.connected = connected;
   }
 
   const worker = await startWorker({ workerPath, onPush, onSocket, onFatal, signal, logger });
 
   function startListening(state, now) {
-    if (!watching(state) || state.details?.broadcasting !== true || state.connected || state.starting ||
+    if (!watching(state) || state.details?.broadcasting !== true || !state.details.ownerId || state.startRequested ||
       now - (state.lastStart ?? 0) < 30_000) return;
     state.lastStart = now;
-    const epoch = state.socketEpoch;
-    state.starting = worker.call('start', { room: state.id }).catch(() => {
+    const generation = state.socketGeneration ??= ++nextSocketGeneration;
+    state.startRequested = true;
+    void worker.call('start', {
+      room: state.id, entryId: state.entryId, generation, liveId: state.details.liveRoomId,
+      anchorId: state.details.ownerId,
+    }).catch(() => {
+      if (state.socketGeneration === generation) state.startRequested = false;
       report(state, '推送连接启动失败，稍后重试');
-    }).finally(() => { if (state.socketEpoch === epoch) state.starting = undefined; });
+    });
   }
 
   function stopListening(state) {
     state.connected = false;
-    state.starting = undefined;
+    state.socketGeneration = undefined;
+    state.startRequested = false;
     state.lastStart = undefined;
-    state.socketEpoch++;
     return worker.call('stop', { room: state.id }).catch(() => {});
+  }
+
+  function createObserver(state) {
+    return createRoomObserver({ roomId: state.id, entryId: state.entryId, ingest, roomIdByLiveId,
+      isEnabled: () => watching(state) });
   }
 
   async function readProfile(state) {
@@ -166,13 +191,38 @@ export async function observeDouyinDirect({
     state.lastProfile = now;
     state.probing = true;
     try {
-      const result = await worker.call('profile', { room: state.id }, { withMetadata: true });
+      const result = await worker.call('profile', { room: state.id, entryId: state.entryId }, { withMetadata: true });
       if (!watching(state)) return;
       applyClock(result, now);
-      const details = readRoomDetails(result.data);
+      let details = readRoomDetails(result.data);
       if (!details) {
+        if (state.entryState !== 'mismatch') setEntryState(state, 'unavailable');
         report(state, '纯数据房间详情暂不可用，可能需要更新抖音 Cookie');
         return;
+      }
+      const expectedOwnerId = getRoomEntry(state.id)?.ownerId ?? state.verifiedOwnerId;
+      if (expectedOwnerId && details.ownerId && details.ownerId !== expectedOwnerId) {
+        if (state.entryState !== 'mismatch') {
+          state.details = undefined;
+          state.policy.clear();
+          state.pendingRounds.clear();
+          state.rounds.clear();
+          state.membershipRevision++;
+          state.observer.dispose();
+          state.observer = createObserver(state);
+          setEntryState(state, 'mismatch');
+          await stopListening(state);
+        }
+        return;
+      }
+      if (details.ownerId) {
+        state.verifiedOwnerId = details.ownerId;
+        setEntryState(state, null);
+      } else {
+        if (state.entryState === 'mismatch') return;
+        setEntryState(state, expectedOwnerId ? null : 'unverified');
+        // A room may return offline status without an owner. Its nickname and avatar are unverified.
+        details = { liveRoomId: details.liveRoomId, broadcasting: false, offline: true };
       }
       const previous = state.details;
       const previousChannel = state.observer.activeChannel();
@@ -183,6 +233,7 @@ export async function observeDouyinDirect({
         return;
       }
       if (previous && previous.liveRoomId !== details.liveRoomId) {
+        state.details = undefined;
         state.policy.clear();
         state.pendingRounds.clear();
         state.rounds.clear();
@@ -210,6 +261,7 @@ export async function observeDouyinDirect({
         if (channel !== state.observer.activeChannel()) hintRoster(state, channel, 'room details');
       }
     } catch {
+      if (watching(state) && state.entryState !== 'mismatch') setEntryState(state, 'unavailable');
       report(state, '纯数据房间详情查询失败，稍后重试');
     } finally {
       state.probing = false;
@@ -220,9 +272,10 @@ export async function observeDouyinDirect({
     if (closing || replacing || signal?.aborted) return [];
     const now = Date.now();
     const knownRooms = typeof roomIds === 'function' ? roomIds() : roomIds;
-    const enabled = new Set(currentCookies.length ? [...knownRooms].filter(id => isEnabled(id)) : []);
+    const enabled = new Set(currentCookies.length
+      ? [...knownRooms].filter(id => isEnabled(id) && !getRoomEntry(id)?.identityUnverified) : []);
     for (const [id, state] of rooms) {
-      if (enabled.has(id)) continue;
+      if (enabled.has(id) && entryFor(id) === state.entryId) continue;
       rooms.delete(id);
       state.observer.dispose();
       void stopListening(state);
@@ -231,9 +284,9 @@ export async function observeDouyinDirect({
     for (const id of enabled) {
       let state = rooms.get(id);
       if (!state) {
-        state = { id, policy: createRosterRefreshPolicy(), pendingRounds: new Map(), rounds: new Set(), socketEpoch: 0,
+        state = { id, entryId: entryFor(id), policy: createRosterRefreshPolicy(), pendingRounds: new Map(), rounds: new Set(),
           membershipRevision: 0 };
-        state.observer = createRoomObserver({ roomId: id, ingest, roomIdByLiveId, isEnabled: () => watching(state) });
+        state.observer = createObserver(state);
         rooms.set(id, state);
       }
       state.observer.expire(now);
@@ -273,15 +326,13 @@ export async function observeDouyinDirect({
     const { roomId } = input;
     if (roomId && currentCookies.length) {
       try {
-        const details = readRoomDetails(await worker.call('profile', { room: roomId }));
+        const details = readRoomDetails(await worker.call('verify', { room: roomId }));
         if (details?.ownerId && typeof details.name === 'string' && details.name.trim()) {
           return { roomId, anchor: details.name, ownerId: details.ownerId,
             avatarUrl: details.avatarUrl, broadcasting: details.broadcasting };
         }
       } catch {
         // A room page may still include the host identity when the endpoint does not.
-      } finally {
-        if (!rooms.has(roomId)) await worker.call('stop', { room: roomId }).catch(() => {});
       }
     }
     return verifyRoomPage(input, { cookies: currentCookies, fetchImpl, signal });

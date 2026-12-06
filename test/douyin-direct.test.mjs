@@ -34,22 +34,27 @@ function battle(id, finish = false, scoreId = '202', score = 83) {
     payload: Buffer.concat(fields).toString('base64') };
 }
 
-async function setup(t, { first = room(2), members = [['201', '10002']], cookies = cookie } = {}) {
+async function setup(t, { first = room(2), members = [['201', '10002']], cookies = cookie, roomEntry = null,
+  onStart, logger = {} } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: started });
   const events = [];
   const calls = [];
+  const entryStates = [];
   let handlers;
   let nextProfile = first;
   let nextRoster = roster(...members);
   let enabled = true;
+  let entry = roomEntry;
   const collector = await observeDouyinDirect({
-    roomIds: [roomId], isEnabled: () => enabled, ingest: event => events.push(event), logger: {}, cookies,
+    roomIds: [roomId], isEnabled: () => enabled, ingest: event => events.push(event), logger, cookies,
+    getRoomEntry: () => entry, onEntryState: (id, state) => entryStates.push({ id, state }),
     startWorker: async input => {
       handlers = input;
       return {
         async call(action, args, options) {
           calls.push({ action, args });
-          const data = action === 'profile' ? nextProfile : action === 'roster' ? await nextRoster : {};
+          if (action === 'start') await onStart?.(args);
+          const data = action === 'profile' ? await nextProfile : action === 'roster' ? await nextRoster : {};
           return options?.withMetadata ? { data } : data;
         },
         async close() {},
@@ -58,7 +63,10 @@ async function setup(t, { first = room(2), members = [['201', '10002']], cookies
   });
   t.after(() => collector.close());
   await setImmediate();
-  return { events, calls, handlers, collector, setProfile: next => { nextProfile = next; },
+  const push = message => handlers.onPush({ generation: calls.findLast(call => call.action === 'start')?.args.generation,
+    ...message });
+  return { events, calls, entryStates, handlers: { ...handlers, onPush: push }, collector,
+    setEntry: next => { entry = next; }, setProfile: next => { nextProfile = next; },
     setRoster: next => { nextRoster = next; }, setEnabled: next => { enabled = next; },
     async advance(ms) {
       t.mock.timers.tick(ms);
@@ -66,6 +74,28 @@ async function setup(t, { first = room(2), members = [['201', '10002']], cookies
       await setImmediate();
     } };
 }
+
+test('采集器已启动但应答超时时沿用同一代号重试', async t => {
+  let attempts = 0;
+  const connections = [];
+  const state = await setup(t, {
+    logger: { info: (...args) => connections.push(args) },
+    onStart() {
+      if (++attempts === 1) throw new Error('模拟启动应答超时');
+    },
+  });
+  await state.advance(30_001);
+  const starts = state.calls.filter(call => call.action === 'start');
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0].args.generation, starts[1].args.generation);
+  state.handlers.onSocket({ room: roomId, connected: true, generation: starts[0].args.generation });
+  assert.equal(connections.length, 1);
+});
+
+test('仅保留历史但身份未核实的旧监控不启动采集', async t => {
+  const state = await setup(t, { roomEntry: { entryId: roomId, identityUnverified: true } });
+  assert.deepEqual(state.calls.map(call => call.action), ['configure']);
+});
 
 test('纯数据采集在同一频道的新一轮 PK 使用重新核实的主播名单', async t => {
   const state = await setup(t);
@@ -164,4 +194,70 @@ test('已确认离开旧频道时，查询新名单失败也不会保留旧连�
   const oldCount = state.calls.filter(call => call.action === 'roster' && call.args.channelId === channelId).length;
   await state.advance(12_000);
   assert.equal(state.calls.filter(call => call.action === 'roster' && call.args.channelId === channelId).length, oldCount);
+});
+
+test('入口返回其他房主时拒绝其资料和连麦，换成同一 UID 的入口后恢复', async t => {
+  const unrelated = room(2);
+  unrelated.data.data[0].owner_user_id_str = '102';
+  const state = await setup(t, { first: unrelated, roomEntry: { entryId: 'previous', ownerId: hostId } });
+  assert.deepEqual(state.events, []);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'mismatch' });
+  assert.deepEqual(state.calls.map(call => call.action), ['configure', 'profile', 'stop']);
+  assert.equal(state.calls[1].args.entryId, 'previous');
+
+  const noOwner = room(4, false);
+  delete noOwner.data.data[0].owner_user_id_str;
+  state.setProfile(noOwner);
+  await state.advance(8000);
+  assert.deepEqual(state.events, []);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'mismatch' });
+
+  state.setEntry({ entryId: 'replacement', ownerId: hostId });
+  state.setProfile(room(2));
+  await state.advance(1);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: null });
+  const profile = state.events.find(event => event.type === 'profile');
+  assert.equal(profile.roomId, roomId);
+  assert.equal(profile.entryId, 'replacement');
+  assert.equal(profile.anchorId, hostId);
+  const start = state.calls.find(call => call.action === 'start');
+  assert.equal(start.args.entryId, 'replacement');
+  assert.equal(start.args.anchorId, hostId);
+  assert.equal(start.args.liveId, liveRoomId);
+});
+
+test('换入口后拒绝旧连接推送和在途房间详情', async t => {
+  const state = await setup(t, { roomEntry: { entryId: 'previous', ownerId: hostId } });
+  const generation = state.calls.find(call => call.action === 'start').args.generation;
+  const oldRequest = Promise.withResolvers();
+  state.setProfile(oldRequest.promise);
+  t.mock.timers.tick(45_000);
+  const oldReads = state.collector.refresh();
+  assert.equal(oldReads.length, 1);
+
+  state.setEntry({ entryId: 'replacement', ownerId: hostId });
+  state.setProfile(room(2));
+  await state.advance(1);
+  const freshGeneration = state.calls.findLast(call => call.action === 'start').args.generation;
+  assert.notEqual(freshGeneration, generation);
+  const count = state.calls.length;
+  state.handlers.onPush({ ...battle('30001'), generation });
+  assert.equal(state.calls.length, count);
+  const oldProfile = room(2);
+  oldProfile.data.data[0].owner.nickname = '过时昵称';
+  oldRequest.resolve(oldProfile);
+  await Promise.all(oldReads);
+  assert.equal(state.events.some(event => event.anchor === '过时昵称'), false);
+});
+
+test('无房主 UID 的下播响应只更新直播状态', async t => {
+  const offline = room(4, false);
+  delete offline.data.data[0].owner_user_id_str;
+  const state = await setup(t, { first: offline, roomEntry: { entryId: roomId, ownerId: hostId } });
+  const profile = state.events.find(event => event.type === 'profile');
+  assert.equal(profile.broadcasting, false);
+  assert.equal(profile.anchor, undefined);
+  assert.equal(profile.anchorId, undefined);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: null });
+  assert.equal(state.calls.some(call => call.action === 'start'), false);
 });

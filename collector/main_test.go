@@ -62,8 +62,8 @@ func TestSnapshotAcceptsAliasAndPreservesRawIDs(t *testing.T) {
 	}
 	r := room{client: client, msToken: "fixture-token", refreshAfter: time.Now().Add(time.Minute)}
 	for _, input := range []command{
-		{Action: "profile", Room: "ToneTong"},
-		{Action: "roster", Room: "ToneTong", LiveID: "9007199254740993", ChannelID: "9007199254740995", AnchorID: "9007199254740997"},
+		{Action: "profile", Room: "persisted-key", EntryID: "ToneTong"},
+		{Action: "roster", Room: "persisted-key", EntryID: "ToneTong", LiveID: "9007199254740993", ChannelID: "9007199254740995", AnchorID: "9007199254740997"},
 	} {
 		response, err := r.snapshot(t.Context(), input)
 		if err != nil {
@@ -76,6 +76,41 @@ func TestSnapshotAcceptsAliasAndPreservesRawIDs(t *testing.T) {
 	}
 }
 
+type handshakeTransport struct {
+	*douyin.HTTPClient
+	testing *testing.T
+	page    string
+}
+
+func (s *handshakeTransport) Get(_ context.Context, address string, _ douyin.Headers, _ string) (*douyin.Response, error) {
+	if address != liveBase+"/NewEntry" {
+		s.testing.Fatalf("身份尚未核实便发出请求: %s", address)
+	}
+	return &douyin.Response{StatusCode: 200, Body: []byte(s.page)}, nil
+}
+
+func TestListenRejectsUnverifiedTargetBeforeOpeningSocket(t *testing.T) {
+	for _, tc := range []struct{ name, roomID, anchorID string }{
+		{"直播场次变化", "1003", "11"},
+		{"房主变化", "1002", "12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := fmt.Sprintf(`{\"roomId\":\"%s\",\"user_unique_id\":\"24\",\"anchor\":{\"id_str\":\"%s\"}}`, tc.roomID, tc.anchorID)
+			transport := &handshakeTransport{testing: t, page: page}
+			client, err := douyin.NewClient("fixture=value", douyin.Options{Transport: transport})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &room{client: client, operation: make(chan struct{}, 1)}
+			w := &worker{requests: make(chan struct{}, 1)}
+			cmd := command{Room: "OldEntry", EntryID: "NewEntry", LiveID: "1002", AnchorID: "11"}
+			if err := w.listen(t.Context(), r, cmd, func(event) { t.Error("身份尚未核实便发布事件") }, newReplayWindow()); err == nil || err.Error() != "live stream identity changed" {
+				t.Fatalf("未拒绝不符的直播身份: %v", err)
+			}
+		})
+	}
+}
+
 func TestWorkerRejectsInvalidCommandsWithoutExposingCookie(t *testing.T) {
 	const fixtureCookie = "fixture=sample-value"
 	input := fmt.Sprintf(`{"id":1,"action":"configure","cookie":%q}
@@ -83,6 +118,8 @@ func TestWorkerRejectsInvalidCommandsWithoutExposingCookie(t *testing.T) {
 {"id":3,"action":"roster","room":"ToneTong","liveId":"not-a-number","channelId":"10"}
 {"id":4,"action":"stop","room":"ToneTong"}
 {"id":5,"action":"configure","cookie":"bad\nvalue"}
+{"id":6,"action":"start","room":"ToneTong","entryId":"invalid/path","liveId":"10","anchorId":"11","generation":1}
+{"id":7,"action":"start","room":"ToneTong","entryId":"Different"}
 `, fixtureCookie)
 	var output bytes.Buffer
 	run(strings.NewReader(input), &output)
@@ -90,7 +127,7 @@ func TestWorkerRejectsInvalidCommandsWithoutExposingCookie(t *testing.T) {
 		t.Fatal("Cookie 泄露到输出")
 	}
 	decoder := json.NewDecoder(&output)
-	for i := 0; i <= 5; i++ {
+	for i := 0; i <= 7; i++ {
 		var got event
 		if err := decoder.Decode(&got); err != nil {
 			t.Fatal(err)
@@ -98,7 +135,7 @@ func TestWorkerRejectsInvalidCommandsWithoutExposingCookie(t *testing.T) {
 		if got.ID != i || (i == 0 && got.Kind != "ready") {
 			t.Fatalf("事件顺序不正确: %+v", got)
 		}
-		invalid := i == 2 || i == 3 || i == 5
+		invalid := i == 2 || i == 3 || i >= 5
 		if invalid != (got.Error != "") {
 			t.Fatalf("命令校验结果错误: %+v", got)
 		}

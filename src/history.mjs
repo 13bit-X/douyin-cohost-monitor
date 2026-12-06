@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import manifest from '../package.json' with { type: 'json' };
 import { DOUYIN_AVATAR_DOMAINS } from './douyin-avatar.mjs';
 import { parseDouyinCookies } from './douyin.mjs';
 import { isRoomId, parseRoomInput } from './douyin-room.mjs';
@@ -109,7 +110,7 @@ async function updateMonitoring(request, response, saveEnabled, onMonitoringChan
   sendJson(response, request.method, 200, { enabled: updated });
 }
 
-async function addRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom }) {
+async function saveRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom }, roomId) {
   const body = await readJson(request, response, 4096);
   if (!body) return;
   const input = parseRoomInput(body.value?.input);
@@ -137,18 +138,23 @@ async function addRoom(request, response, { monitor, logger, onMonitoringChanged
     sendJson(response, request.method, 422, { error: '未能核实主播直播间，请检查地址或尝试输入抖音号' });
     return;
   }
-  const result = monitor.addRoom(room);
+  const result = roomId ? monitor.updateRoomEntry(roomId, room) : monitor.addRoom(room);
+  if (result.error) {
+    sendJson(response, request.method, result.status ?? 409, { error: result.error });
+    return;
+  }
   if (!result.duplicate) onMonitoringChanged?.();
-  sendJson(response, request.method, result.duplicate ? 200 : 201, result);
+  sendJson(response, request.method, roomId || result.duplicate ? 200 : 201, result);
 }
 
 export function createHistoryServer({
   monitor, logger = console, onMonitoringChanged, resolveRoom, cookieSettings, replaceCookies, notificationSettings,
 }) {
-  const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => [
-    route,
-    { mime, body: readFileSync(new URL(filename, import.meta.url)) },
-  ]));
+  const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => {
+    const file = readFileSync(new URL(filename, import.meta.url));
+    const body = route === '/' ? file.toString('utf8').replace('{{version}}', () => manifest.version) : file;
+    return [route, { mime, body }];
+  }));
   let savingCookie = false;
 
   async function updateCookie(request, response) {
@@ -231,6 +237,16 @@ export function createHistoryServer({
       const monitoring = allMonitoring || roomMonitoring;
       const rooms = url.pathname === '/api/rooms';
       const roomPath = /^\/api\/rooms\/([^/]+)$/.exec(url.pathname);
+      const entryPath = /^\/api\/rooms\/([^/]+)\/entry$/.exec(url.pathname);
+      if (entryPath && method === 'PUT') {
+        const roomId = entryPath[1];
+        if (!isRoomId(roomId)) {
+          sendJson(response, method, 400, { error: '监控记录标识无效' });
+          return;
+        }
+        await saveRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom }, roomId);
+        return;
+      }
       if (roomPath && method === 'DELETE') {
         const roomId = roomPath[1];
         if (!isRoomId(roomId)) {
@@ -248,7 +264,7 @@ export function createHistoryServer({
         return;
       }
       if (rooms && method === 'POST') {
-        await addRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom });
+        await saveRoom(request, response, { monitor, logger, onMonitoringChanged, resolveRoom });
         return;
       }
       if (monitoring && method === 'PUT') {
@@ -257,8 +273,8 @@ export function createHistoryServer({
         await updateMonitoring(request, response, saveEnabled, onMonitoringChanged);
         return;
       }
-      if (roomPath || monitoring || (method !== 'GET' && method !== 'HEAD')) {
-        const allow = roomPath ? 'DELETE' : monitoring ? 'PUT' : rooms ? 'GET, HEAD, POST' : 'GET, HEAD';
+      if (roomPath || entryPath || monitoring || (method !== 'GET' && method !== 'HEAD')) {
+        const allow = roomPath ? 'DELETE' : entryPath || monitoring ? 'PUT' : rooms ? 'GET, HEAD, POST' : 'GET, HEAD';
         sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: allow });
         return;
       }

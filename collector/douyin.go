@@ -69,12 +69,12 @@ func (r *room) snapshot(ctx context.Context, cmd command) (*douyin.Response, err
 			p.Add(pair[0], pair[1])
 		}
 	} else {
-		p.Add("web_rid", cmd.Room)
+		p.Add("web_rid", cmd.entry())
 	}
 	p.Add("msToken", r.msToken)
 	p.WithABogusHost(r.client, nil, liveHost)
 	headers := douyin.BuildHeaders(douyin.HeaderGET)
-	headers.SetReferer(liveBase + "/" + cmd.Room)
+	headers.SetReferer(liveBase + "/" + cmd.entry())
 	response, err := r.client.HTTP.Get(ctx, douyin.BuildURL(liveBase+path, p.SpliceURL()), headers, r.client.CookieStr())
 	if err != nil {
 		return nil, err
@@ -99,12 +99,12 @@ type handshake struct {
 	seed     proto.Message
 }
 
-func (w *worker) listen(ctx context.Context, r *room, name string, send func(event), recent *replayWindow) error {
+func (w *worker) listen(ctx context.Context, r *room, cmd command, send func(event), recent *replayWindow) error {
 	setup, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 	var start handshake
 	err := w.withRoomRequest(setup, r, func() error {
-		info, err := r.client.GetLiveInfo(setup, name)
+		info, err := r.client.GetLiveInfo(setup, cmd.entry())
 		if err != nil {
 			return err
 		}
@@ -113,8 +113,14 @@ func (w *worker) listen(ctx context.Context, r *room, name string, send func(eve
 		if !idPattern.MatchString(start.roomID) || !idPattern.MatchString(start.userID) {
 			return errors.New("invalid live stream identity")
 		}
+		anchorID, _ := info["anchor_id"].(string)
+		// The upstream parser can substitute the viewer ID when the anchor is absent.
+		// Always require the internal room ID the profile linked to the verified anchor.
+		if start.roomID != cmd.LiveID || anchorID != "" && anchorID != start.userID && anchorID != cmd.AnchorID {
+			return errors.New("live stream identity changed")
+		}
 		r.refreshSession(setup)
-		data, err := r.client.GetWebcastDetail(setup, start.userID, start.roomID, liveBase+"/"+name)
+		data, err := r.client.GetWebcastDetail(setup, start.userID, start.roomID, liveBase+"/"+cmd.entry())
 		if err != nil {
 			return err
 		}

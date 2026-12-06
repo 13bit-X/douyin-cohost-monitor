@@ -11,6 +11,8 @@ const refreshButton = document.querySelector('#refresh');
 const addAnchorButton = document.querySelector('#add-anchor');
 const anchorDialog = document.querySelector('#anchor-dialog');
 const anchorForm = document.querySelector('#anchor-form');
+const anchorDialogTitle = document.querySelector('#anchor-dialog-title');
+const anchorEntryHint = document.querySelector('#anchor-entry-hint');
 const anchorInput = document.querySelector('#anchor-input');
 const anchorSubmit = document.querySelector('#anchor-submit');
 const anchorCancel = document.querySelector('#anchor-cancel');
@@ -58,6 +60,11 @@ const notificationLabels = {
   pending: '待发送', sending: '发送中', sent: '已发送', failed: '发送失败',
   unknown: '待确认', skipped: '未发送',
 };
+const entryProblems = {
+  mismatch: ['房主不符', '这个入口已指向其他主播。'],
+  unverified: ['身份待核实', '暂时无法核实这个入口的主播身份。'],
+  unavailable: ['入口暂不可用', '暂时无法读取直播间。如果主播已改号，可在「更多」中更换入口。'],
+};
 
 let currentRequest;
 let renderedSessions;
@@ -67,6 +74,7 @@ let renderedRoomOptions;
 let renderedAnchors;
 let timerClock;
 let anchorRooms = [];
+let editingAnchor;
 let monitoringEnabled;
 let monitoringPending = false;
 let historyRetentionDays;
@@ -92,7 +100,8 @@ function timeNode(value, fallback = '未获取') {
 }
 
 function roomLabel(room) {
-  return room?.anchor || (room?.roomId ? '直播间 ' + room.roomId : '主播待识别');
+  const entryId = room?.entryId ?? room?.roomId;
+  return room?.anchor || (entryId ? '直播间 ' + entryId : '主播待识别');
 }
 
 function primaryRoom(session) {
@@ -379,14 +388,17 @@ function renderRooms(rooms, removedRooms) {
   if (options.some(([id]) => id === selected)) roomFilter.value = selected;
 }
 
-function anchorCard(room) {
+function anchorCard(room, actionsOpen) {
   const enabled = room.enabled !== false;
   const paused = monitoringEnabled === false || !enabled;
   const watching = !paused && cookieRequired.hidden;
+  const entryProblem = entryProblems[room.entryState];
+  const entryBlocksLive = entryProblem && (room.entryState !== 'unavailable' || (!room.live && !room.active));
   const card = element('article', 'anchor-card');
   const name = element('h2', 'anchor-name');
-  const identity = personName(roomLabel(room), room.avatarUrl, { roomId: room.roomId });
-  if (watching && room.live) {
+  const entryId = room.entryState === 'mismatch' || room.identityUnverified ? undefined : room.entryId ?? room.roomId;
+  const identity = personName(roomLabel(room), room.avatarUrl, { roomId: entryId });
+  if (watching && !entryBlocksLive && room.live) {
     const avatar = identity.firstElementChild;
     const frame = element('span', 'live-avatar');
     avatar.replaceWith(frame);
@@ -396,6 +408,8 @@ function anchorCard(room) {
   let badge;
   if (!watching) {
     badge = element('span', 'chip anchor-state', paused ? '已暂停' : '等待 Cookie');
+  } else if (entryBlocksLive) {
+    badge = element('span', 'chip anchor-state anchor-entry-state', entryProblem[0]);
   } else if (room.active) {
     badge = element('span', 'chip anchor-state ' + (room.mode ? 'chip-pk' : 'chip-active'),
       room.mode ? room.mode + '中' : '连麦中');
@@ -405,14 +419,18 @@ function anchorCard(room) {
   const header = element('div', 'anchor-header');
   header.append(name, badge);
   card.append(header);
+  const problem = entryProblem && element('p', 'anchor-entry-problem', room.identityUnverified
+    ? '旧历史无法核实主播身份，保留供查看。请通过「添加主播」新建监控。' : entryProblem[1]);
+  if (problem) card.append(problem);
 
-  if (watching && room.active) {
+  if (watching && !entryBlocksLive && room.active) {
     const details = element('dl', 'anchor-details');
     const peers = element('ul', 'anchor-peers');
     for (const peer of room.peers ?? []) {
       const item = element('li');
       const name = peer.name || (peer.roomId ? roomLabel(peer) : '主播 ' + peer.id);
-      item.append(personName(name, peer.avatarUrl, { roomId: peer.roomId, liveRoomId: peer.liveRoomId }));
+      const publicEntry = peer.entryId === null ? undefined : peer.entryId ?? peer.roomId;
+      item.append(personName(name, peer.avatarUrl, { roomId: publicEntry, liveRoomId: peer.liveRoomId }));
       peers.append(item);
     }
     fact(details, '连麦对象', peers.childElementCount ? peers : '等待识别');
@@ -451,13 +469,31 @@ function anchorCard(room) {
   history.dataset.roomId = room.roomId;
   history.dataset.anchorControl = 'history';
   history.setAttribute('aria-label', '查看' + roomLabel(room) + '的连麦历史');
+  const edit = element('button', 'anchor-entry', '更换入口');
+  edit.type = 'button';
+  edit.dataset.roomId = room.roomId;
+  edit.dataset.anchorControl = 'entry';
+  edit.setAttribute('aria-label', '更换入口，' + roomLabel(room));
+  edit.setAttribute('aria-haspopup', 'dialog');
   const remove = element('button', 'anchor-remove', '删除');
   remove.type = 'button';
   remove.dataset.roomId = room.roomId;
   remove.dataset.anchorControl = 'remove';
   remove.setAttribute('aria-label', '删除' + roomLabel(room) + '的监控');
   remove.setAttribute('aria-haspopup', 'dialog');
-  footer.append(monitor, history, remove);
+  const actions = element('details', 'anchor-actions');
+  actions.open = actionsOpen;
+  actions.dataset.roomId = room.roomId;
+  const more = element('summary', 'anchor-more', '更多');
+  more.dataset.roomId = room.roomId;
+  more.dataset.anchorControl = 'more';
+  more.setAttribute('aria-label', roomLabel(room) + '的更多操作');
+  const options = element('div', 'anchor-action-options');
+  if (room.entryState === 'mismatch') problem.append(' ', edit);
+  else if (!room.identityUnverified) options.append(edit);
+  options.append(remove);
+  actions.append(more, options);
+  footer.append(monitor, history, actions);
   card.append(footer);
   if (monitoringErrors.has(room.roomId)) {
     const error = element('p', 'anchor-switch-error', '监控设置保存失败，请重试。');
@@ -479,13 +515,15 @@ function renderAnchors(rooms) {
   if (renderedAnchors === key) return;
   renderedAnchors = key;
   const focused = anchorList.contains(document.activeElement) && document.activeElement.dataset;
-  const cards = rooms.map(anchorCard);
+  const openActions = new Set([...anchorList.querySelectorAll('.anchor-actions[open]')].map(actions => actions.dataset.roomId));
+  const cards = rooms.map(room => anchorCard(room, openActions.has(room.roomId)));
   anchorList.replaceChildren(...(cards.length ? cards : [element('p', 'empty', '暂无监控主播。')]));
-  if (focused?.anchorControl) {
-    [...anchorList.querySelectorAll('button[data-anchor-control]')].find(button =>
-      button.dataset.roomId === focused.roomId && button.dataset.anchorControl === focused.anchorControl)
-      ?.focus({ preventScroll: true });
-  }
+  if (focused?.anchorControl) findAnchorControl(focused.roomId, focused.anchorControl)?.focus({ preventScroll: true });
+}
+
+function findAnchorControl(roomId, action) {
+  return [...anchorList.querySelectorAll('[data-anchor-control]')].find(control =>
+    control.dataset.roomId === roomId && control.dataset.anchorControl === action);
 }
 
 function renderMonitoringSwitch() {
@@ -562,6 +600,9 @@ function openRemoveDialog(roomId) {
 }
 
 removeCancel.addEventListener('click', () => removeDialog.close());
+removeDialog.addEventListener('close', () => {
+  findAnchorControl(removeForm.dataset.roomId, 'more')?.focus({ preventScroll: true });
+});
 removeDialog.addEventListener('cancel', event => {
   if (removeSubmit.disabled) event.preventDefault();
 });
@@ -778,13 +819,28 @@ cookieDialog.addEventListener('close', () => {
   cookieRead?.abort();
   cookieForm.reset();
 });
-addAnchorButton.addEventListener('click', () => {
+function openAnchorDialog(room) {
+  editingAnchor = room;
   anchorForm.reset();
   anchorFormError.textContent = '';
   anchorAddResult.textContent = '';
+  anchorDialogTitle.textContent = room ? '更换采集入口' : '添加主播';
+  anchorEntryHint.textContent = room
+    ? '「' + roomLabel(room) + '」当前使用入口 ' + (room.entryId ?? room.roomId) + '。'
+    : '';
+  anchorEntryHint.hidden = !room;
+  anchorSubmit.textContent = room ? '验证并保存' : '添加';
   anchorDialog.showModal();
-});
+}
+
+addAnchorButton.addEventListener('click', () => openAnchorDialog());
 anchorCancel.addEventListener('click', () => anchorDialog.close());
+anchorDialog.addEventListener('close', () => {
+  if (!editingAnchor) return;
+  const { roomId, entryState } = editingAnchor;
+  const shortcut = entryState === 'mismatch' ? findAnchorControl(roomId, 'entry') : null;
+  (shortcut?.getClientRects().length ? shortcut : findAnchorControl(roomId, 'more'))?.focus({ preventScroll: true });
+});
 anchorDialog.addEventListener('cancel', event => {
   if (anchorSubmit.disabled) event.preventDefault();
 });
@@ -801,33 +857,49 @@ anchorForm.addEventListener('submit', async event => {
 
   anchorFormError.textContent = '';
   anchorInput.readOnly = anchorCancel.disabled = anchorSubmit.disabled = true;
-  anchorSubmit.textContent = '正在添加…';
+  const room = editingAnchor;
+  const failure = room ? '暂时无法更换入口，请重试。' : '暂时无法添加主播，请重试。';
+  const path = room ? './api/rooms/' + encodeURIComponent(room.roomId) + '/entry' : './api/rooms';
+  anchorSubmit.textContent = room ? '正在验证…' : '正在添加…';
   try {
-    const response = await fetch(new URL('./api/rooms', import.meta.url), {
-      method: 'POST',
+    const response = await fetch(new URL(path, import.meta.url), {
+      method: room ? 'PUT' : 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ input }),
       signal: AbortSignal.timeout(40_000),
     });
     const result = await response.json();
     if (!response.ok) {
-      anchorFormError.textContent = result.error || '暂时无法添加主播，请重试。';
+      anchorFormError.textContent = result.error || failure;
       return;
     }
     const name = result.anchor || result.roomId;
     anchorDialog.close();
-    anchorAddResult.textContent = result.duplicate ? name + '已在监控列表中。'
+    anchorAddResult.textContent = room ? '已更换「' + name + '」的采集入口。'
+      : result.duplicate ? name + '已在监控列表中。'
       : result.pending ? '已添加 ' + name + '，等待抖音返回主播资料。' : '已添加 ' + name + '。';
     void load();
   } catch {
-    anchorFormError.textContent = '暂时无法添加主播，请重试。';
+    anchorFormError.textContent = failure;
   } finally {
     anchorInput.readOnly = anchorCancel.disabled = anchorSubmit.disabled = false;
-    anchorSubmit.textContent = '添加';
+    anchorSubmit.textContent = room ? '验证并保存' : '添加';
     if (anchorDialog.open) anchorInput.focus();
   }
 });
 monitoringSwitch.addEventListener('click', () => { void toggleMasterMonitoring(); });
+document.addEventListener('click', event => {
+  for (const actions of anchorList.querySelectorAll('.anchor-actions[open]')) {
+    if (!actions.contains(event.target)) actions.open = false;
+  }
+});
+anchorList.addEventListener('keydown', event => {
+  const actions = event.target.closest('.anchor-actions[open]');
+  if (event.key !== 'Escape' || !actions) return;
+  event.preventDefault();
+  actions.open = false;
+  actions.querySelector('summary').focus();
+});
 anchorList.addEventListener('click', event => {
   const control = event.target.closest('button[data-anchor-control]');
   if (!control) return;
@@ -836,8 +908,18 @@ anchorList.addEventListener('click', event => {
     void toggleMonitoring(roomId);
     return;
   }
+  const actions = control.closest('.anchor-actions');
+  if (actions) {
+    actions.open = false;
+    actions.querySelector('summary').focus({ preventScroll: true });
+  }
   if (anchorControl === 'remove') {
     openRemoveDialog(roomId);
+    return;
+  }
+  if (anchorControl === 'entry') {
+    const room = anchorRooms.find(anchor => anchor.roomId === roomId);
+    if (room) openAnchorDialog(room);
     return;
   }
   if (roomFilter.value !== roomId) {

@@ -26,7 +26,7 @@ export function parseDouyinCookies(header) {
   return cookies;
 }
 
-export function createRoomObserver({ roomId, roomIdByLiveId, ingest, isEnabled }) {
+export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, isEnabled }) {
   let details;
   let active;
   let disposed = false;
@@ -47,7 +47,7 @@ export function createRoomObserver({ roomId, roomIdByLiveId, ingest, isEnabled }
     }));
     const own = participants?.find(person => person.id === details?.ownerId);
     ingest({
-      ...event, roomId, anchor: details?.name || own?.name, anchorId: details?.ownerId,
+      ...event, roomId, ...(entryId ? { entryId } : {}), anchor: details?.name || own?.name, anchorId: details?.ownerId,
       anchorAvatarUrl: details?.avatarUrl ?? own?.avatarUrl, participants
     });
   }
@@ -128,7 +128,8 @@ export function createRoomObserver({ roomId, roomIdByLiveId, ingest, isEnabled }
     }
     details = next;
     publish({ type: 'profile', at, broadcasting: next.broadcasting });
-    roomIdByLiveId.set(details.liveRoomId, roomId);
+    if (!next.offline && next.ownerId) roomIdByLiveId.set(next.liveRoomId, roomId);
+    else if (roomIdByLiveId.get(next.liveRoomId) === roomId) roomIdByLiveId.delete(next.liveRoomId);
     if (next.offline || next.channelIds?.length === 0) {
       presence({ active: false, channelId: active }, at);
     }

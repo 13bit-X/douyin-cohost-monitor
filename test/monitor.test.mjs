@@ -3,6 +3,7 @@ import { mkdtemp, readdir, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { createMonitor, ROOM_HISTORY_RETENTION_DAYS } from '../src/monitor.mjs';
 import { createHistoryServer } from '../src/history.mjs';
 
@@ -40,6 +41,7 @@ test('删除状态跨重启保留，重新添加取消清理，到期只移除�
 
   const now = Date.now();
   monitor.ingest(event('profile', { anchorId: '301', at: now - 30 }));
+  monitor.ingest(event('profile', { roomId: '1002', anchorId: '302', at: now - 30 }));
   monitor.ingest(event('battle', { battleId: '3001', at: now - 20 }));
   monitor.ingest(event('presence', { active: true, channelId: '2002', at: now - 10 }));
   monitor.ingest(event('presence', { roomId: '1002', active: true, channelId: '2002', at: now - 10 }));
@@ -178,6 +180,7 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
   const initial = open();
   try {
     const legacyParticipant = { id: '2', name: '合成主播乙' };
+    initial.monitor.ingest(event('profile', { anchorId: '1' }));
     initial.monitor.ingest(event('presence', { active: true, ongoing: true, participants: [legacyParticipant] }));
     initial.monitor.ingest(event('battle', { battleId: '3001', at: ORIGIN + 10, startedAt: ORIGIN + 5 }));
     await initial.monitor.flush();
@@ -194,6 +197,9 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
       assert.equal(restarted.monitor.isEnabled('1001'), false);
       assert.deepEqual(restarted.monitor.listRooms()[0], {
         roomId: '1001',
+        entryId: '1001',
+        ownerId: '1',
+        entryState: null,
         anchor: '合成主播甲',
         avatarUrl: null,
         enabled: true,
@@ -228,6 +234,117 @@ test('启动时进行中的连麦持久保存且重启后不会重复通知', as
     for (const filename of await readdir(dir)) await unlink(join(dir, filename));
     await rmdir(dir);
   }
+});
+
+test('更换入口保留同场历史，拒绝旧入口和不同主播的事件', async t => {
+  const { monitor, messages } = setup(t, { rooms: ['1001'] });
+  monitor.ingest(event('profile', { anchorId: '301', entryId: '1001', broadcasting: true }));
+  monitor.ingest(event('presence', { anchorId: '301', entryId: '1001', active: true }));
+  await monitor.flush();
+  assert.equal(messages.length, 1);
+
+  monitor.ingest(event('profile', { anchorId: '401', anchor: '另一位主播', entryId: '1001', at: ORIGIN + 1 }));
+  assert.equal(monitor.listRooms()[0].entryState, 'mismatch');
+  assert.equal(monitor.listRooms()[0].anchor, '合成主播甲');
+  assert.equal(monitor.getRoomEntry('1001').ownerId, '301');
+  assert.deepEqual(monitor.updateRoomEntry('1001', { roomId: '5555', ownerId: '301' }),
+    { roomId: '1001', entryId: '5555', anchor: '合成主播甲' });
+
+  monitor.ingest(event('presence', { anchorId: '301', entryId: '1001', active: true, channelId: '2002', at: ORIGIN + 2 }));
+  monitor.ingest(event('presence', { anchorId: '301', entryId: '5555', active: true, at: ORIGIN + 3 }));
+  await monitor.flush();
+  assert.equal(messages.length, 1);
+  assert.deepEqual(monitor.listSessions({ roomId: '1001' }).map(row => row.channelId), ['2001']);
+
+  monitor.ingest(event('presence', { anchorId: '301', entryId: '5555', active: true, channelId: '2003', at: ORIGIN + 4 }));
+  await monitor.flush();
+  assert.equal(messages[1].body.click, 'https://live.douyin.com/5555');
+});
+
+test('旧监控从历史恢复已知 UID，连续换入口并重启后仍保留原设置', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-entry-migration-'));
+  const databasePath = join(dir, 'monitor.sqlite');
+  const open = roomId => createMonitor({ databasePath, rooms: [roomId, '1002'] });
+  let monitor = open('1001');
+  t.after(async () => {
+    await monitor.close();
+    for (const filename of await readdir(dir)) await unlink(join(dir, filename));
+    await rmdir(dir);
+  });
+  monitor.ingest(event('profile', { anchorId: '301' }));
+  monitor.ingest(event('presence', { anchorId: '301', active: true }));
+  await monitor.close();
+  using db = new DatabaseSync(databasePath);
+  db.exec('DELETE FROM room_owners');
+  monitor = open('1001');
+  assert.equal(monitor.getRoomEntry('1001').ownerId, '301');
+  monitor.ingest(event('profile', { anchorId: '401' }));
+  assert.equal(monitor.listRooms()[0].entryState, 'mismatch');
+  monitor.setEnabled('1001', false);
+  assert.equal(monitor.updateRoomEntry('1001', { roomId: '5555', ownerId: '301' }).entryId, '5555');
+  await monitor.close();
+  monitor = open('5555');
+  assert.equal(monitor.updateRoomEntry('1001', { roomId: '6666', ownerId: '301' }).entryId, '6666');
+  monitor.ingest(event('profile', { roomId: '1002', anchorId: '302' }));
+  assert.equal(monitor.updateRoomEntry('1002', { roomId: '5555', ownerId: '302' }).entryId, '5555');
+  await monitor.close();
+  monitor = open('5555');
+  assert.deepEqual([...monitor.roomIds()], ['1001', '1002']);
+  assert.equal(monitor.isEnabled('1001'), false);
+  assert.equal(monitor.listSessions({ roomId: '1001' }).length, 1);
+  assert.equal(monitor.getRoomEntry('1001').entryId, '6666');
+  assert.equal(monitor.getRoomEntry('1002').entryId, '5555');
+
+  monitor.ingest(event('presence', { roomId: '1002', active: true, channelId: '2003',
+    participants: [{ id: '401', roomId: '1001', name: '另一位主播' }] }));
+  assert.equal(monitor.listRooms().find(row => row.roomId === '1002').peers[0].entryId, undefined);
+});
+
+test('旧历史无法核实身份时，相同入口也要新建监控', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-unverified-history-'));
+  const settings = { databasePath: join(dir, 'monitor.sqlite'), rooms: ['1001'] };
+  let monitor = createMonitor(settings);
+  t.after(async () => {
+    await monitor.close();
+    for (const filename of await readdir(dir)) await unlink(join(dir, filename));
+    await rmdir(dir);
+  });
+  monitor.ingest(event('presence', { active: true, anchorId: '301' }));
+  monitor.ingest(event('presence', { active: true, anchorId: '302', channelId: '2002', at: ORIGIN + 1 }));
+  await monitor.close();
+  monitor = createMonitor(settings);
+  assert.equal(monitor.getRoomEntry('1001').identityUnverified, true);
+  monitor.ingest(event('profile', { anchorId: '303', anchor: '新主播' }));
+  const added = monitor.addRoom({ roomId: '1001', ownerId: '303', anchor: '新主播' });
+  assert.notEqual(added.roomId, '1001');
+  assert.equal(monitor.getRoomEntry('1001').ownerId, null);
+  assert.equal(monitor.getRoomEntry(added.roomId).entryId, '1001');
+  assert.equal(monitor.listSessions({ roomId: '1001' }).length, 2);
+  assert.equal(monitor.listSessions({ roomId: '1001' }).every(session => session.endedAt), true);
+  assert.equal(monitor.listSessions({ roomId: added.roomId }).length, 0);
+});
+
+test('更换入口会更新限流重试中的通知网页链接', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: ORIGIN });
+  const sent = [];
+  const { monitor } = setup(t, {
+    rooms: ['1001'],
+    async fetchImpl(_url, { body }) {
+      sent.push(JSON.parse(body));
+      return sent.length === 1 ? new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+        : new Response(null, { status: 200 });
+    },
+  });
+  monitor.ingest(event('profile', { anchorId: '301' }));
+  monitor.ingest(event('presence', { anchorId: '301', active: true,
+    participants: [{ id: '301', liveRoomId: '9001' }] }));
+  await monitor.flush();
+  assert.equal(sent[0].actions[0].url, 'https://live.douyin.com/1001');
+  monitor.updateRoomEntry('1001', { roomId: '5555', ownerId: '301' });
+  t.mock.timers.tick(1000);
+  await monitor.flush();
+  assert.equal(sent[1].actions[0].url, 'https://live.douyin.com/5555');
+  assert.equal(sent[1].click, sent[0].click);
 });
 
 test('连麦历史翻页保留直播间筛选，同一时间的记录不会漏读', async t => {

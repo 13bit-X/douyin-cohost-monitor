@@ -11,7 +11,10 @@
     <header class="site-header">
       <div class="layout site-header-inner">
         <div class="brand"><span class="brand-mark" aria-hidden="true"></span>抖音连麦监控</div>
-        <span class="timezone">北京时间 UTC+8</span>
+        <div class="site-meta">
+          <span class="timezone">北京时间 UTC+8</span>
+          <span class="site-version">v{{version}}</span>
+        </div>
       </div>
     </header>
     <main class="layout page">
@@ -57,8 +60,9 @@
     <dialog id="anchor-dialog" class="anchor-dialog" aria-labelledby="anchor-dialog-title">
       <form id="anchor-form" class="anchor-form">
         <h2 id="anchor-dialog-title">添加主播</h2>
+        <p id="anchor-entry-hint" class="anchor-entry-hint" hidden></p>
         <label for="anchor-input">抖音号、主播主页或直播间链接</label>
-        <input id="anchor-input" name="input" type="text" required maxlength="2048"
+        <input id="anchor-input" name="input" type="text" aria-describedby="anchor-entry-hint" required maxlength="2048"
           autocomplete="off" autocapitalize="none" spellcheck="false" autofocus>
         <p class="monitoring-error" id="anchor-form-error" role="alert"></p>
         <div class="anchor-form-actions">

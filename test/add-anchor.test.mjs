@@ -35,6 +35,8 @@ test('网页添加主播后可筛选历史、暂停并在重启后保留', async
       return { roomId, anchor, ownerId: '34567', broadcasting: true };
     }
     if (input.roomId === '54321') return { roomId: '54321', anchor, ownerId: '34567' };
+    if (input.roomId === 'NewEntry') return { roomId: 'NewEntry', anchor: '改名后的主播', ownerId: '34567' };
+    if (input.roomId === 'OtherEntry') return { roomId: 'OtherEntry', anchor, ownerId: '98765' };
     if (input.roomId === 'Awaiting_1') return { roomId: input.roomId, pending: true };
     if (input.profileUrl) return verifyRoomPage(input, {
       fetchImpl: async () => new Response('<title>抖音</title>', { headers: { 'Content-Type': 'text/html' } }),
@@ -86,16 +88,33 @@ test('网页添加主播后可筛选历史、暂停并在重启后保留', async
     assert.deepEqual(await update.json(), { enabled: false });
     assert.equal(monitor.isEnabled(roomId), false);
 
+    const entryPath = '/api/rooms/' + encodeURIComponent(roomId) + '/entry';
+    const changeEntry = (input, site) => request(entryPath, 'PUT', { input }, site);
+    assert.equal((await changeEntry('NewEntry', 'cross-site')).status, 403);
+    assert.equal((await changeEntry('OtherEntry')).status, 409);
+    assert.equal((await changeEntry('Awaiting_1')).status, 422);
+    assert.equal((await request('/api/rooms/12345/entry', 'PUT', { input: 'OtherEntry' })).status, 409);
+    assert.equal(monitor.getRoomEntry(roomId).entryId, roomId);
+    const replaced = await changeEntry('https://live.douyin.com/NewEntry?anchor_id=98765');
+    assert.equal(replaced.status, 200);
+    assert.deepEqual(await replaced.json(), { roomId, entryId: 'NewEntry', anchor: '改名后的主播' });
+    assert.equal(monitor.isEnabled(roomId), false);
+    assert.equal((await add('NewEntry')).status, 200);
+    assert.equal((await add('OtherEntry')).status, 201);
+
     const pending = await add('Awaiting_1');
     assert.equal(pending.status, 201);
     assert.deepEqual(await pending.json(), { roomId: 'Awaiting_1', anchor: '', pending: true });
 
     await monitor.close();
-    monitor = createMonitor(settings);
+    monitor = createMonitor({ ...settings, rooms: [...settings.rooms, 'NewEntry'] });
     const restored = monitor.listRooms().find(room => room.roomId === roomId);
-    assert.equal(restored?.anchor, anchor);
+    assert.equal(restored?.anchor, '改名后的主播');
+    assert.equal(restored.entryId, 'NewEntry');
+    assert.equal(restored.ownerId, '34567');
     assert.equal(restored.enabled, false);
     assert.equal(monitor.listSessions({ roomId }).length, 1);
+    assert.equal(monitor.listRooms().some(room => room.roomId === 'NewEntry'), false);
     assert.equal(monitor.listRooms().find(room => room.roomId === 'Awaiting_1')?.active, null);
   } finally {
     await new Promise(resolve => server.close(resolve));

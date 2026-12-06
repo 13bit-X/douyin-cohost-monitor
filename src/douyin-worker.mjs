@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseDouyinJson } from './douyin-snapshot.mjs';
 
+const PROTOCOL_VERSION = 1;
 const START_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const SHUTDOWN_TIMEOUT_MS = 1500;
@@ -56,6 +57,10 @@ export async function startDouyinWorker({ workerPath, workerArgs = [], onPush, o
       return;
     }
     if (message?.kind === 'ready' && !started) {
+      if (message.protocol !== PROTOCOL_VERSION) {
+        fail(new Error('纯数据采集器版本不匹配，请使用当前代码重新构建采集器'));
+        return;
+      }
       started = true;
       ready.resolve();
       return;
