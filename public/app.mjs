@@ -125,10 +125,11 @@ function uniquePersonByName(participants, name) {
 
 function personForRoom(participants, room) {
   if (!room) return undefined;
-  const identified = participants.find(person => person.roomId && person.roomId === room.roomId);
+  const identified = participants.find(person => room.ownerId
+    ? person.id === room.ownerId : person.roomId && person.roomId === room.roomId);
   if (identified) return identified;
   const legacy = uniquePersonByName(participants, room.anchor);
-  return legacy && !legacy.roomId ? legacy : undefined;
+  return legacy && !legacy.roomId && (!room.ownerId || !legacy.id) ? legacy : undefined;
 }
 
 function personForScore(participants, score) {
@@ -185,13 +186,13 @@ function personName(name, avatarUrl, { className, roomId, liveRoomId, history = 
     : /^[1-9]\d{0,24}$/.test(liveRoomId ?? '')
       ? 'https://webcast.amemv.com/douyin/webcast/reflow/' + liveRoomId : null;
   const label = element(url ? 'a' : history ? 'button' : 'span', 'person-text', name);
+  if (history) label.title = name;
   if (url) {
     label.href = url;
     label.target = '_blank';
     label.rel = 'noopener noreferrer';
   } else if (history) {
     label.type = 'button';
-    label.title = name;
     label.addEventListener('click', (event) => {
       event.preventDefault();
       revealFullName(label);
@@ -201,32 +202,43 @@ function personName(name, avatarUrl, { className, roomId, liveRoomId, history = 
   return person;
 }
 
+function historyRoomName(room, person) {
+  const verifiedParticipant = room?.ownerId && room.ownerId === person?.id;
+  return {
+    name: room?.anchor || person?.name || roomLabel(room),
+    avatarUrl: person?.avatarUrl,
+    roomId: publicRoomId(room),
+    liveRoomId: room?.entryId === null && !verifiedParticipant ? undefined : person?.liveRoomId,
+  };
+}
+
 function showPeople(session) {
   const primary = primaryRoom(session);
   const participants = session.participants;
   const hostPerson = personForRoom(participants, primary);
-  const host = {
-    name: primary?.anchor || hostPerson?.name || roomLabel(primary),
-    avatarUrl: hostPerson?.avatarUrl,
-  };
-
+  const host = historyRoomName(primary, hostPerson);
   const listed = new Set(hostPerson ? [hostPerson] : []);
   const peers = [];
   for (const room of session.rooms) {
     if (room === primary) continue;
     const person = personForRoom(participants, room);
     if (person) listed.add(person);
-    peers.push({ name: room.anchor || person?.name || roomLabel(room), avatarUrl: person?.avatarUrl });
+    peers.push(historyRoomName(room, person));
   }
   for (const person of participants) {
     if (listed.has(person)) continue;
-    if (person.roomId && session.rooms.some(room => room.roomId === person.roomId)) continue;
     peers.push({
       name: person.name || roomLabel(person),
       avatarUrl: person.avatarUrl,
+      roomId: publicRoomId(person),
+      liveRoomId: person.liveRoomId,
     });
   }
   return { host, peers, primary, hostPerson };
+}
+
+function publicRoomId(person) {
+  return person?.entryId === null ? undefined : person?.entryId ?? person?.roomId;
 }
 
 function fact(container, label, content) {
@@ -253,6 +265,7 @@ function scoreList(entries, participants, { grouped = false, ranked = false } = 
   let rank = 0;
   for (const [position, [index, score]] of entries.entries()) {
     const person = personForScore(participants, score);
+    const linkedPerson = score.id && person?.id === score.id ? person : undefined;
     const nickname = score.name || person?.name;
     const name = nickname || '参与方 ' + (index + 1);
     const missing = score.score == null;
@@ -266,7 +279,11 @@ function scoreList(entries, participants, { grouped = false, ranked = false } = 
       if (!missing) previousScore = score.score;
       personLabel.append(element('span', 'score-rank', missing ? '' : rank + '.'));
     }
-    personLabel.append(personName(name, score.avatarUrl || person?.avatarUrl, { history: true }));
+    personLabel.append(personName(name, score.avatarUrl || person?.avatarUrl, {
+      history: true,
+      roomId: publicRoomId(linkedPerson),
+      liveRoomId: linkedPerson?.liveRoomId,
+    }));
     const points = element('span', missing && !showTeamScore ? 'score-value score-value-missing' : 'score-value', summary);
     points.title = summary;
     item.append(personLabel, points);
@@ -408,8 +425,8 @@ function sessionCard(session, open) {
 
   const summary = element(hasRounds ? 'summary' : 'header', 'session-summary');
   const people = element('span', 'session-people');
-  people.append(personName(host.name, host.avatarUrl, { className: 'session-anchor', history: true }));
-  for (const peer of peers) people.append(personName(peer.name, peer.avatarUrl, { history: true }));
+  people.append(personName(host.name, host.avatarUrl, { ...host, className: 'session-anchor', history: true }));
+  for (const peer of peers) people.append(personName(peer.name, peer.avatarUrl, { ...peer, history: true }));
   if (!peers.length) people.append(element('span', 'session-unknown', '对方待识别'));
 
   const chips = element('span', 'session-tags');
@@ -488,8 +505,7 @@ function anchorCard(room, actionsOpen) {
     for (const peer of room.peers ?? []) {
       const item = element('li');
       const name = peer.name || (peer.roomId ? roomLabel(peer) : '主播 ' + peer.id);
-      const publicEntry = peer.entryId === null ? undefined : peer.entryId ?? peer.roomId;
-      item.append(personName(name, peer.avatarUrl, { roomId: publicEntry, liveRoomId: peer.liveRoomId }));
+      item.append(personName(name, peer.avatarUrl, { roomId: publicRoomId(peer), liveRoomId: peer.liveRoomId }));
       peers.append(item);
     }
     fact(details, '连麦对象', peers.childElementCount ? peers : '等待识别');
@@ -738,9 +754,9 @@ function renderSessions(sessions) {
   const open = new Set([...sessionList.querySelectorAll('details[open]')].map(node => node.dataset.sessionId));
   const activeControl = document.activeElement;
   const focusedEntry = activeControl?.closest('.session');
-  const focusedName = activeControl?.matches('button.person-text') ? activeControl.textContent : null;
+  const focusedName = activeControl?.matches('.person-text') ? activeControl.textContent : null;
   const nameIndex = focusedName
-    ? [...focusedEntry.querySelectorAll('button.person-text')].indexOf(activeControl) : -1;
+    ? [...focusedEntry.querySelectorAll('.person-text')].indexOf(activeControl) : -1;
   const openName = fullNamePopover.matches(':popover-open');
   const restoreName = openName && focusedName === fullNamePopover.textContent;
   const entries = sessions.map(session => sessionCard(session, open.has(String(session.id))));
@@ -749,11 +765,11 @@ function renderSessions(sessions) {
   updateTimers();
   const replacement = entries.find(entry => entry.dataset.sessionId === focusedEntry?.dataset.sessionId);
   if (replacement) {
-    const buttons = [...replacement.querySelectorAll('button.person-text')];
-    const name = buttons[nameIndex]?.textContent === focusedName ? buttons[nameIndex]
-      : buttons.find(button => button.textContent === focusedName && button.getClientRects().length);
-    (name ?? replacement.querySelector('summary') ?? buttons[0])?.focus({ preventScroll: true });
-    if (restoreName && name) revealFullName(name);
+    const names = [...replacement.querySelectorAll('.person-text')];
+    const name = names[nameIndex]?.textContent === focusedName ? names[nameIndex]
+      : names.find(label => label.textContent === focusedName && label.getClientRects().length);
+    (name ?? replacement.querySelector('summary') ?? names[0])?.focus({ preventScroll: true });
+    if (restoreName && name?.matches('button')) revealFullName(name);
   }
 }
 

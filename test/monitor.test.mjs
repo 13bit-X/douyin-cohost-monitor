@@ -247,8 +247,14 @@ test('更换入口保留同场历史，拒绝旧入口和不同主播的事件',
   assert.equal(monitor.listRooms()[0].entryState, 'mismatch');
   assert.equal(monitor.listRooms()[0].anchor, '合成主播甲');
   assert.equal(monitor.getRoomEntry('1001').ownerId, '301');
+  const mismatched = monitor.listSessions()[0];
+  assert.equal(mismatched.rooms[0].entryId, null);
+  assert.equal(mismatched.participants.find(person => person.id === '301').entryId, null);
   assert.deepEqual(monitor.updateRoomEntry('1001', { roomId: '5555', ownerId: '301' }),
     { roomId: '1001', entryId: '5555', anchor: '合成主播甲' });
+  const updated = monitor.listSessions()[0];
+  assert.equal(updated.rooms[0].entryId, '5555');
+  assert.equal(updated.participants.find(person => person.id === '301').entryId, '5555');
 
   monitor.ingest(event('presence', { anchorId: '301', entryId: '1001', active: true, channelId: '2002', at: ORIGIN + 2 }));
   monitor.ingest(event('presence', { anchorId: '301', entryId: '5555', active: true, at: ORIGIN + 3 }));
@@ -259,6 +265,31 @@ test('更换入口保留同场历史，拒绝旧入口和不同主播的事件',
   monitor.ingest(event('presence', { anchorId: '301', entryId: '5555', active: true, channelId: '2003', at: ORIGIN + 4 }));
   await monitor.flush();
   assert.equal(messages[1].body.click, 'https://live.douyin.com/5555');
+});
+
+test('从其他房间采集的旧入口通过主播 UID 链接到当前入口', async t => {
+  const { monitor } = setup(t, { rooms: ['1001', '1002'] });
+  monitor.ingest(event('profile', { anchorId: '301' }));
+  monitor.updateRoomEntry('1001', { roomId: '5555', ownerId: '301' });
+  monitor.ingest(event('presence', { anchorId: '301', active: true }));
+  monitor.ingest(event('presence', {
+    roomId: '1002', anchorId: '302', anchor: '合成主播乙', active: true, at: ORIGIN + 1,
+    participants: [
+      { id: '301', name: '合成主播甲', roomId: '5555', liveRoomId: '888888' },
+      { id: '303', name: '合成主播丙', roomId: '1001', liveRoomId: '999999' },
+    ],
+  }));
+  const entryForPeer = () => monitor.listSessions()[0].participants.find(person => person.id === '301');
+  assert.equal(entryForPeer().roomId, '5555');
+  assert.equal(entryForPeer().entryId ?? entryForPeer().roomId, '5555');
+  assert.equal(monitor.listSessions()[0].rooms.find(room => room.roomId === '1001').ownerId, '301');
+  assert.equal(monitor.listSessions()[0].participants.find(person => person.id === '303').entryId, null);
+
+  monitor.updateRoomEntry('1001', { roomId: '6666', ownerId: '301' });
+  assert.equal(entryForPeer().entryId, '6666');
+
+  monitor.setEntryState('1001', 'mismatch');
+  assert.equal(entryForPeer().entryId, null);
 });
 
 test('旧监控从历史恢复已知 UID，连续换入口并重启后仍保留原设置', async t => {
