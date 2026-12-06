@@ -21,6 +21,12 @@ function asTime(value) {
 function createDouyinClock() {
   let offset = 0;
   let observedAt = -Infinity;
+  let uncertainty = 0;
+  function estimate(at) {
+    if (at >= observedAt - 2000 && at - observedAt <= CLOCK_SAMPLE_MAX_AGE) {
+      return { at: at + offset, latestAt: at + offset + uncertainty };
+    }
+  }
   return {
     sample(dateHeader, ageHeader, sentAt, receivedAt) {
       const upstreamDate = Date.parse(dateHeader);
@@ -32,10 +38,10 @@ function createDouyinClock() {
       if (Math.abs(difference) > CLOCK_SAMPLE_MAX_AGE) return;
       observedAt = receivedAt;
       offset = Math.round(difference);
+      uncertainty = Math.ceil(500 + roundTrip / 2);
     },
-    now(at = Date.now()) {
-      return at >= observedAt - 2000 && at - observedAt <= CLOCK_SAMPLE_MAX_AGE ? at + offset : at;
-    },
+    estimate,
+    now: (at = Date.now()) => estimate(at)?.at ?? at,
   };
 }
 
@@ -85,7 +91,7 @@ function broadcasterName(person) {
   return `「主播 ${person.id}」`;
 }
 
-function notificationPayload(event, kind) {
+function notificationPayload(event, kind, joined = []) {
   const participants = sessionParticipants(event);
   const source = participants.find(person => isSourceAnchor(event, person));
   const anchor = broadcasterName({ name: event.anchor || source?.name, roomId: event.roomId });
@@ -98,6 +104,11 @@ function notificationPayload(event, kind) {
     message: event.ongoing ? `${subject}的${kind}已在进行。` : `${subject}开始${kind}。`,
     click: liveRoomId ? `snssdk1128://webcast_room?id=${liveRoomId}` : webUrl,
   };
+  if (joined.length) {
+    payload.title = '主播加入连麦';
+    const cohost = joined.some(person => isSourceAnchor(event, person)) ? '当前连麦' : `${anchor}的连麦`;
+    payload.message = `${joined.map(broadcasterName).join('、')}加入了${cohost}。`;
+  }
   if (liveRoomId) payload.actions = [{ action: 'view', label: '打开网页版', url: webUrl }];
   return payload;
 }
@@ -121,6 +132,14 @@ function mergeScores(previous, updates) {
 }
 
 function createSchema(db) {
+  const notifications = `CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    kind TEXT NOT NULL CHECK (kind IN ('opening', 'join')),
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    available_at INTEGER NOT NULL
+  )`;
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
@@ -206,15 +225,48 @@ function createSchema(db) {
       PRIMARY KEY(channel_id, mode, battle_id)
     );
     CREATE INDEX IF NOT EXISTS rounds_session ON rounds(session_id);
-    CREATE TABLE IF NOT EXISTS notifications (
-      session_id INTEGER PRIMARY KEY REFERENCES sessions(id),
-      status TEXT NOT NULL,
-      payload TEXT NOT NULL,
-      available_at INTEGER NOT NULL
+    CREATE TABLE IF NOT EXISTS notification_rosters (
+      session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      baseline_at INTEGER NOT NULL,
+      last_at INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(status, available_at);
-    UPDATE notifications SET status = 'unknown' WHERE status = 'sending';
+    CREATE TABLE IF NOT EXISTS notification_members (
+      session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      uid TEXT NOT NULL,
+      first_seen_at INTEGER,
+      PRIMARY KEY(session_id, uid)
+    );
   `);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(notifications);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('notifications') WHERE name = 'kind'").get()) {
+      db.exec(`ALTER TABLE notifications RENAME TO opening_notifications;
+        ${notifications};
+        INSERT INTO notifications (session_id, kind, status, payload, available_at)
+          SELECT session_id, 'opening', status, payload, available_at FROM opening_notifications;
+        DROP TABLE opening_notifications;
+        INSERT OR IGNORE INTO notification_members(session_id, uid)
+          SELECT s.id, person.value ->> '$.id'
+          FROM sessions s, json_each(s.participants) person
+          WHERE s.ended_at IS NULL AND typeof(person.value ->> '$.id') = 'text'
+            AND (person.value ->> '$.id') GLOB '[1-9]*'
+            AND (person.value ->> '$.id') NOT GLOB '*[^0-9]*'
+            AND length(person.value ->> '$.id') <= 25;`);
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('notification_members') WHERE name = 'first_seen_at'").get()) {
+      db.exec(`ALTER TABLE notification_members ADD COLUMN first_seen_at INTEGER;
+        DELETE FROM notification_rosters;`);
+    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS notifications_opening ON notifications(session_id) WHERE kind = 'opening';
+      CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session_id);
+      CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(status, available_at);
+      UPDATE notifications SET status = 'unknown' WHERE status = 'sending';
+      COMMIT;`);
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 export function createMonitor({
@@ -295,11 +347,18 @@ export function createMonitor({
     upsertRound: db.prepare(`INSERT INTO rounds VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(channel_id, mode, battle_id) DO UPDATE SET
       started_at = excluded.started_at, settled_at = excluded.settled_at, scores = excluded.scores`),
-    enqueue: db.prepare('INSERT INTO notifications VALUES (?, ?, ?, ?)'),
-    ready: db.prepare(`SELECT session_id, payload FROM notifications WHERE status = 'pending' AND available_at <= ?
-      ORDER BY available_at, session_id LIMIT 1`),
-    claim: db.prepare("UPDATE notifications SET status = 'sending' WHERE session_id = ? AND status = 'pending'"),
-    finish: db.prepare('UPDATE notifications SET status = ?, available_at = ? WHERE session_id = ?'),
+    notificationRoster: db.prepare('SELECT baseline_at, last_at FROM notification_rosters WHERE session_id = ?'),
+    saveNotificationRoster: db.prepare(`INSERT INTO notification_rosters VALUES (?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET last_at = excluded.last_at`),
+    notificationMember: db.prepare('SELECT first_seen_at FROM notification_members WHERE session_id = ? AND uid = ?'),
+    observeNotificationMember: db.prepare('INSERT OR IGNORE INTO notification_members VALUES (?, ?, ?)'),
+    resolveNotificationMember: db.prepare(`INSERT INTO notification_members(session_id, uid) VALUES (?, ?)
+      ON CONFLICT(session_id, uid) DO UPDATE SET first_seen_at = NULL`),
+    enqueue: db.prepare('INSERT INTO notifications (session_id, kind, status, payload, available_at) VALUES (?, ?, ?, ?, ?)'),
+    ready: db.prepare(`SELECT id, payload FROM notifications WHERE status = 'pending' AND available_at <= ?
+      ORDER BY available_at, id LIMIT 1`),
+    claim: db.prepare("UPDATE notifications SET status = 'sending' WHERE id = ? AND status = 'pending'"),
+    finish: db.prepare('UPDATE notifications SET status = ?, available_at = ? WHERE id = ?'),
     replaceNotificationUrl: db.prepare(`UPDATE notifications
       SET payload = CASE WHEN json_extract(payload, '$.click') = :oldUrl
         THEN json_set(payload, '$.click', :newUrl) ELSE json_set(payload, '$.actions[0].url', :newUrl) END
@@ -307,7 +366,7 @@ export function createMonitor({
         AND session_id IN (SELECT session_id FROM session_rooms WHERE room_id = :roomId)
         AND (json_extract(payload, '$.click') = :oldUrl OR json_extract(payload, '$.actions[0].url') = :oldUrl)`),
     histories: db.prepare(`SELECT s.*, n.status AS notification_status FROM sessions s
-      JOIN notifications n ON n.session_id = s.id WHERE (? = '' OR EXISTS (
+      JOIN notifications n ON n.session_id = s.id AND n.kind = 'opening' WHERE (? = '' OR EXISTS (
         SELECT 1 FROM session_rooms r WHERE r.session_id = s.id AND r.room_id = ?
       )) AND (s.first_seen_at, s.id) < (?, ?) ORDER BY s.first_seen_at DESC, s.id DESC LIMIT ?`),
     historyRooms: db.prepare('SELECT room_id AS roomId, anchor FROM session_rooms WHERE session_id = ? ORDER BY room_id'),
@@ -499,7 +558,7 @@ export function createMonitor({
   }
 
   function purgeRemovedRooms(now = Date.now()) {
-    // An in-flight notification still holds its session ID, which SQLite can reuse after a delete.
+    // SQLite can reuse the ID of a deleted notification while a send is still in flight.
     if (publications.size) return;
     const due = queries.dueRooms.all(now);
     if (!due.length) return;
@@ -589,8 +648,58 @@ export function createMonitor({
     const session = queries.addSession.get(event.channelId, kind, startedAt, event.at, endedAt);
     const payload = JSON.stringify(notificationPayload(event, kind));
     const status = getNotificationSettings().enabled && endedAt == null ? 'pending' : 'skipped';
-    queries.enqueue.run(session.id, status, payload, Date.now());
+    queries.enqueue.run(session.id, 'opening', status, payload, Date.now());
+    if (endedAt == null) {
+      for (const person of sessionParticipants(event)) {
+        const uid = douyinId(person.id);
+        if (uid) queries.resolveNotificationMember.run(session.id, uid);
+      }
+    }
     return session;
+  }
+
+  function recordNotificationRoster(session, event) {
+    const members = (event.participants ?? []).filter(person => douyinId(person?.id) &&
+      (person.linkStatus == null || person.linkStatus === 2));
+    if (!members.length) return;
+    const at = event.rosterAt === undefined ? event.at : asTime(event.rosterAt);
+    const roster = queries.notificationRoster.get(session.id);
+    if (!roster) {
+      for (const person of members) queries.resolveNotificationMember.run(session.id, douyinId(person.id));
+      if (at != null) {
+        const latestAt = asTime(event.rosterLatestAt) ?? at;
+        queries.saveNotificationRoster.run(session.id, Math.max(at, latestAt), at);
+      }
+      return;
+    }
+    if (at == null) {
+      // A future join time cannot establish which stay this uncalibrated observation saw.
+      for (const person of members) queries.observeNotificationMember.run(session.id, douyinId(person.id), null);
+      return;
+    }
+    if (at < roster.last_at) return;
+    queries.saveNotificationRoster.run(session.id, roster.baseline_at, at);
+
+    const joined = [];
+    for (const person of members) {
+      const uid = douyinId(person.id);
+      const previous = queries.notificationMember.get(session.id, uid);
+      if (previous?.first_seen_at === null) continue;
+      const joinedAt = asTime(person.joinedAt);
+      if (joinedAt == null || joinedAt > at) {
+        queries.observeNotificationMember.run(session.id, uid, at);
+        continue;
+      }
+      queries.resolveNotificationMember.run(session.id, uid);
+      // A later join timestamp cannot explain an earlier observation of the same UID.
+      if (joinedAt > roster.baseline_at && (!previous || joinedAt <= previous.first_seen_at)) {
+        joined.push({ id: uid, name: asName(person.name), roomId: asId(person.roomId) });
+      }
+    }
+    if (joined.length && getNotificationSettings().enabled) {
+      const payload = JSON.stringify(notificationPayload(event, session.kind, joined));
+      queries.enqueue.run(session.id, 'join', 'pending', payload, Date.now());
+    }
   }
 
   function ingestPresence(event, previous) {
@@ -604,6 +713,7 @@ export function createMonitor({
     if (event.active !== true || !event.channelId) return;
     if (queries.historicalSession.get(event.channelId, event.at, event.at)) return;
     const session = queries.activeSession.get(event.channelId) ?? addSession(event, '普通连麦');
+    recordNotificationRoster(session, event);
     return recordRoom(session, event, previous, true);
   }
 
@@ -737,7 +847,7 @@ export function createMonitor({
       });
       if (response.body) void response.body.cancel().catch(() => {});
       if (response.ok) return { status: 'sent', at: Date.now() };
-      logger.warn?.(`ntfy 返回 HTTP ${response.status}，通知记录 ${notification.session_id}`);
+      logger.warn?.(`ntfy 返回 HTTP ${response.status}，通知记录 ${notification.id}`);
       if (response.status === 429) {
         const header = response.headers.get('Retry-After');
         const retryAt = header && /^\d+$/.test(header) ? Date.now() + Number(header) * 1000 : asTime(header);
@@ -745,7 +855,7 @@ export function createMonitor({
       }
       return { status: response.status >= 500 || response.status === 408 ? 'unknown' : 'failed', at: Date.now() };
     } catch {
-      logger.warn?.(`ntfy 发送结果未知，通知记录 ${notification.session_id}`);
+      logger.warn?.(`ntfy 发送结果未知，通知记录 ${notification.id}`);
       return { status: 'unknown', at: Date.now() };
     }
   }
@@ -755,10 +865,10 @@ export function createMonitor({
     if (!settings.enabled || closed || !monitoringEnabled) return Promise.resolve();
     let next;
     while (publications.size < MAX_CONCURRENT_NOTIFICATIONS && (next = queries.ready.get(Date.now()))) {
-      if (queries.claim.run(next.session_id).changes === 0) continue;
-      const { session_id: sessionId } = next;
+      const { id } = next;
+      if (queries.claim.run(id).changes === 0) continue;
       const request = publish(next, settings).then((result) => {
-        queries.finish.run(result.status, result.at, sessionId);
+        queries.finish.run(result.status, result.at, id);
       }).finally(() => { publications.delete(request); });
       publications.add(request);
     }

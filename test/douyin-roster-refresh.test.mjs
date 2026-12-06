@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRosterRefreshPolicy, MEMBER_FALLBACK_MS } from '../src/douyin-roster-refresh.mjs';
 import { readHostRoster } from '../src/douyin-snapshot.mjs';
+import { createRoomObserver } from '../src/douyin.mjs';
 import { createMonitor } from '../src/monitor.mjs';
 
 test('下一轮 PK 使用查询后的最新成员，聊天和比分推送不需要额外查询', async t => {
@@ -74,7 +75,57 @@ test('可信的完整名单推送会延后兜底查询，下一轮 PK 仍会查�
   assert.equal(policy.take('1', 7000, true).version, version);
 });
 
-test('普通连麦中途加入和离开的主播只更新卡片，同一场历史保留曾加入的主播', async t => {
+test('本机时钟偏快时仍按先后接收 HTTP 名单和上游时间的加入推送', () => {
+  const observed = [];
+  const observer = createRoomObserver({ roomId: '12345', roomIdByLiveId: new Map(), isEnabled: () => true,
+    clock: { estimate: at => ({ at: at - 11_000 }) }, ingest: event => observed.push(event) });
+  const baseAt = 1_800_000_000_000;
+  const host = { id: '10', liveRoomId: '11' };
+  const peer = { id: '20', liveRoomId: '21' };
+  const guest = { id: '30', liveRoomId: '31', joinedAt: baseAt + 3000 };
+  observer.setDetails({ ownerId: host.id, liveRoomId: host.liveRoomId, broadcasting: true }, baseAt + 11_000);
+  const snapshot = { active: true, channelId: '10001', participants: [host, peer] };
+  assert.equal(observer.presence(snapshot, baseAt + 11_000), true);
+  const push = { ...snapshot, sourceRoomId: host.liveRoomId, participants: [host, peer, guest] };
+  assert.equal(observer.processLink({ ...push, at: baseAt + 4000 }, baseAt + 16_000), true);
+  assert.equal(observer.processLink({ ...push, at: baseAt - 1000 }, baseAt + 17_000), undefined);
+  const presence = observed.filter(event => event.type === 'presence');
+  assert.deepEqual(presence.map(event => event.rosterAt), [baseAt, baseAt + 4000]);
+  assert.equal(presence[1].participants.at(-1).joinedAt, guest.joinedAt);
+});
+
+test('首次名单尚未校时，时钟校准后的开场回补与待连接成员均不触发提醒', async t => {
+  const sent = [];
+  const monitor = createMonitor({ databasePath: ':memory:', logger: {},
+    getNotificationSettings: () => ({ enabled: true, serverUrl: 'https://ntfy.example/', topic: 'roster-fixture' }),
+    async fetchImpl(_url, request) { sent.push(JSON.parse(request.body)); return new Response(null, { status: 200 }); } });
+  t.after(() => monitor.close());
+  const observer = createRoomObserver({ roomId: '12345', roomIdByLiveId: new Map(), isEnabled: () => true,
+    clock: monitor.douyinClock, ingest: monitor.ingest });
+  const baseAt = 1_800_000_000_000;
+  const host = { id: '10', liveRoomId: '11' };
+  const peer = { id: '20', liveRoomId: '21' };
+  const recovered = { id: '30', liveRoomId: '31', joinedAt: baseAt - 5000 };
+  const guest = { id: '40', liveRoomId: '41', joinedAt: baseAt + 7000 };
+  const ambiguous = { id: '50', liveRoomId: '51', joinedAt: baseAt + 5100 };
+  const show = (at, ...people) => observer.presence({ active: true, channelId: '10001',
+    participants: [host, peer, ...people] }, at);
+  observer.setDetails({ ownerId: host.id, liveRoomId: host.liveRoomId, broadcasting: true }, baseAt - 10_000);
+  show(baseAt - 10_000);
+  show(baseAt - 8000, { ...guest, linkStatus: 1 });
+  monitor.douyinClock.sample(new Date(baseAt + 4000).toUTCString(), '0', baseAt - 6000, baseAt - 5000);
+  show(baseAt - 5000, recovered);
+  show(baseAt - 2000, recovered, ambiguous, { ...guest, linkStatus: 1 });
+  await monitor.flush();
+  assert.equal(sent.length, 1);
+  show(baseAt - 1000, recovered, { ...guest, linkStatus: 2 });
+  await monitor.flush();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].title, '主播加入连麦');
+  assert.match(sent[1].message, /主播 40/);
+});
+
+test('入场时间未知时只更新卡片和历史，后续确认中途加入再提醒', async t => {
   const sent = [];
   const monitor = createMonitor({ databasePath: ':memory:', rooms: ['12345'], logger: {},
     getNotificationSettings: () => ({ enabled: true, serverUrl: 'https://ntfy.example/', topic: 'roster-fixture' }),
@@ -96,6 +147,10 @@ test('普通连麦中途加入和离开的主播只更新卡片，同一场历�
   await monitor.flush();
   assert.deepEqual(monitor.listRooms()[0].peers.map(peer => peer.id), ['30']);
   assert.equal(sent.length, 1);
+  apply(17_000, [self, { ...joined, joinedAt: baseAt + 6500 }]);
+  await monitor.flush();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].title, '主播加入连麦');
   assert.equal(monitor.listSessions().length, 1);
   assert.deepEqual(monitor.listSessions()[0].participants.map(person => person.id).sort(), ['10', '20', '30']);
 });

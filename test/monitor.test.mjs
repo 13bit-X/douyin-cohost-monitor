@@ -557,3 +557,125 @@ test('发送结果未知时保留状态，后续刷新不发送第二条通知',
   assert.equal(attempts, 1);
   assert.equal(monitor.listSessions()[0].notificationStatus, 'unknown');
 });
+
+test('只提醒当前名单确认的中途加入，同批合发并忽略回补、乱序和 PK 事件', async t => {
+  const { monitor, messages } = setup(t);
+  const host = { id: '1', name: '合成主播甲', liveRoomId: '9001' };
+  const peer = { id: '2', name: '合成主播乙' };
+  const guest = { id: '3', name: '合成主播丙' };
+  const otherGuest = { id: '4', name: '合成主播丁' };
+  const recovered = { id: '5', name: '回补主播', joinedAt: ORIGIN - 1000 };
+  const stale = { id: '6', name: '旧名单主播', joinedAt: ORIGIN + 1000 };
+  const returned = { id: '7', name: '首次没有入场时间的主播' };
+  const uncalibrated = { id: '8', name: '未校时时已看到的主播' };
+  const presence = (seconds, members, extra = {}) => monitor.ingest(event('presence', {
+    at: ORIGIN + seconds * 1000, active: true, anchorId: '1', participants: [host, ...members], ...extra,
+  }));
+  const joined = [guest, otherGuest].map(person => ({ ...person, joinedAt: ORIGIN + 2000 }));
+  presence(0, [peer]);
+  presence(1, [peer, { name: guest.name }]);
+  presence(2, [peer, guest, recovered, returned]);
+  monitor.ingest(event('battle', { at: ORIGIN + 3000, battleId: '3001', participants: [host, peer, ...joined] }));
+  monitor.ingest(event('settlement', {
+    at: ORIGIN + 4000, battleId: '3001', participants: [host, peer, ...joined],
+    scores: [{ id: guest.id, team: '2', score: 50 }],
+  }));
+  await monitor.flush();
+  assert.deepEqual(messages.map(m => m.body.title), ['普通连麦开始']);
+
+  presence(5, [peer, recovered, ...joined]);
+  presence(3, [peer, stale], { roomId: '1002', anchorId: '2', anchor: peer.name });
+  presence(6, [peer, uncalibrated], { rosterAt: null });
+  presence(7, [peer, { ...joined[0], name: '已改名', joinedAt: ORIGIN + 6500 }, joined[1],
+    { ...recovered, joinedAt: ORIGIN + 6500 }, { ...returned, joinedAt: ORIGIN + 6500 },
+    { ...uncalibrated, joinedAt: ORIGIN + 6500 }]);
+  await Promise.all([monitor.flush(), monitor.flush()]);
+  assert.deepEqual(messages.map(m => m.body.title), ['普通连麦开始', '主播加入连麦']);
+  assert.equal(messages[1].body.message, '「合成主播丙」、「合成主播丁」加入了「合成主播甲」的连麦。');
+  assert.equal(messages[1].body.click, 'snssdk1128://webcast_room?id=9001');
+  assert.deepEqual(messages[1].body.actions, [{ action: 'view', label: '打开网页版', url: 'https://live.douyin.com/1001' }]);
+  const [session] = monitor.listSessions();
+  assert.equal(session.notificationStatus, 'sent');
+  assert.equal(session.rounds[0].scores[0].score, 50);
+});
+
+test('从新加入主播的房间率先确认时，提醒仍描述同一场连麦', async t => {
+  const { monitor, messages } = setup(t);
+  const host = { id: '1', name: '甲' };
+  const peer = { id: '2', name: '乙' };
+  const guest = { id: '3', name: '丙', joinedAt: ORIGIN + 1000 };
+  monitor.ingest(event('presence', { active: true, anchorId: host.id, participants: [host, peer] }));
+  monitor.ingest(event('presence', { active: true, roomId: '1003', anchor: guest.name, anchorId: guest.id,
+    at: ORIGIN + 2000, participants: [host, peer, guest] }));
+  monitor.ingest(event('presence', { active: true, anchorId: host.id,
+    at: ORIGIN + 3000, participants: [host, peer, guest] }));
+  await monitor.flush();
+  assert.deepEqual(messages.map(m => m.body.title), ['普通连麦开始', '主播加入连麦']);
+  assert.equal(messages[1].body.message, '「丙」加入了当前连麦。');
+});
+
+test('旧通知表迁移保留开场投递状态，加入队列和 UID 去重在重启后继续生效', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-join-test-'));
+  const databasePath = join(dir, 'monitor.sqlite');
+  const open = () => setup(t, { databasePath, rooms: ['1001'] });
+  let state = open();
+  t.after(async () => {
+    await state.monitor.close();
+    for (const filename of await readdir(dir)) await unlink(join(dir, filename));
+    await rmdir(dir);
+  });
+  const host = { id: '1', name: '合成主播甲' };
+  const peer = { id: '2', name: '合成主播乙' };
+  const present = (seconds, members) => state.monitor.ingest(event('presence', {
+    at: ORIGIN + seconds * 1000, active: true, anchorId: host.id, participants: [host, peer, ...members],
+  }));
+  state.monitor.ingest(event('profile', { anchorId: host.id }));
+  present(0, []);
+  await state.monitor.flush();
+  await state.monitor.close();
+
+  const legacy = new DatabaseSync(databasePath);
+  try {
+    legacy.exec(`DROP TABLE notification_rosters;
+      DROP TABLE notification_members;
+      ALTER TABLE notifications RENAME TO new_notifications;
+      CREATE TABLE notifications (
+        session_id INTEGER PRIMARY KEY REFERENCES sessions(id),
+        status TEXT NOT NULL, payload TEXT NOT NULL, available_at INTEGER NOT NULL
+      );
+      INSERT INTO notifications SELECT session_id, status, payload, available_at FROM new_notifications;
+      DROP TABLE new_notifications;
+      CREATE INDEX notifications_pending ON notifications(status, available_at);`);
+  } finally {
+    legacy.close();
+  }
+
+  state = open();
+  const baselineGuest = { id: '3', name: '升级时已在场', joinedAt: ORIGIN + 1000 };
+  const guest = { id: '4', name: '升级后加入', joinedAt: ORIGIN + 3000 };
+  present(2, [baselineGuest]);
+  await state.monitor.flush();
+  assert.equal(state.messages.length, 0);
+  present(4, [baselineGuest, guest]);
+  await state.monitor.close();
+
+  state = open();
+  present(5, []);
+  present(6, [{ ...guest, joinedAt: ORIGIN + 5500 }, { ...baselineGuest, joinedAt: ORIGIN + 5500 }]);
+  await state.monitor.flush();
+  assert.deepEqual(state.messages.map(m => m.body.title), ['主播加入连麦']);
+  assert.match(state.messages[0].body.message, /升级后加入/);
+  assert.equal(state.monitor.listSessions()[0].notificationStatus, 'sent');
+
+  await state.monitor.close();
+  const interim = new DatabaseSync(databasePath);
+  try {
+    interim.exec('ALTER TABLE notification_members DROP COLUMN first_seen_at');
+  } finally {
+    interim.close();
+  }
+  state = open();
+  present(8, [{ id: '5', name: '校时前基线不用于补发', joinedAt: ORIGIN + 7000 }]);
+  await state.monitor.flush();
+  assert.equal(state.messages.length, 0);
+});

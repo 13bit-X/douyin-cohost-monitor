@@ -13,8 +13,9 @@ const room = (status, active = true) => ({ status_code: 0, data: { data: [{
   id_str: liveRoomId, owner_user_id_str: hostId, status,
   owner: { nickname: '合成主播' }, linker_map: active ? { 1: channelId } : {},
 }] } });
-const roster = (...members) => ({ status_code: 0, data: { user: [[hostId, liveRoomId], ...members].map(([id, liveId]) => ({
-  user: { id_str: id, own_room: { room_ids_str: [liveId] } }, link_status: 2, content: { linkmic_content: {} },
+const roster = (...members) => ({ status_code: 0, data: { user: [[hostId, liveRoomId], ...members].map(([id, liveId, joinedAt]) => ({
+  user: { id_str: id, own_room: { room_ids_str: [liveId] } }, link_status: 2,
+  content: { linkmic_content: { join_channel_time: joinedAt } },
 })) } });
 
 function varint(value) {
@@ -107,10 +108,13 @@ test('纯数据采集在同一频道的新一轮 PK 使用重新核实的主播�
   state.handlers.onPush(battle('30001'));
   assert.equal(state.calls.filter(call => call.action === 'roster').length, 2);
   assert.equal(state.events.some(event => event.type === 'battle'), false);
-  fresh.resolve(roster(['201', '10002'], ['202', '10003']));
+  fresh.resolve(roster(['201', '10002'], ['202', '10003', (started + 2000) / 1000]));
   await setImmediate();
   const event = state.events.find(event => event.type === 'battle');
   assert.deepEqual(event.participants.map(person => person.id), ['101', '201', '202']);
+  const presence = state.events.findLast(event => event.type === 'presence');
+  assert.equal(presence.rosterAt, started + 2500);
+  assert.equal(presence.participants.find(person => person.id === '202').joinedAt, started + 2000);
   await state.advance(8001);
   assert.equal(state.calls.filter(call => call.action === 'roster').length, 3);
 });

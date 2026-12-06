@@ -180,7 +180,7 @@ export async function observeDouyinDirect({
   }
 
   function createObserver(state) {
-    return createRoomObserver({ roomId: state.id, entryId: state.entryId, ingest, roomIdByLiveId,
+    return createRoomObserver({ roomId: state.id, entryId: state.entryId, ingest, roomIdByLiveId, clock,
       isEnabled: () => watching(state) });
   }
 

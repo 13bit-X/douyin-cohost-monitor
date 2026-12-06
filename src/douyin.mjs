@@ -26,7 +26,7 @@ export function parseDouyinCookies(header) {
   return cookies;
 }
 
-export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, isEnabled }) {
+export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, isEnabled, clock }) {
   let details;
   let active;
   let disposed = false;
@@ -40,9 +40,11 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
 
   function publish(event) {
     if (!watching()) return;
-    const participants = event.participants?.map(({ id, name, roomId: publicId, liveRoomId, avatarUrl }) => ({
+    const participants = event.participants?.map(({ id, name, roomId: publicId, liveRoomId, avatarUrl, joinedAt, linkStatus }) => ({
       id, name, roomId: id === details?.ownerId ? roomId : roomIdByLiveId.get(liveRoomId) ?? publicId,
       liveRoomId,
+      ...(joinedAt == null ? {} : { joinedAt }),
+      ...(linkStatus == null ? {} : { linkStatus }),
       avatarUrl: avatarUrl ?? (id === details?.ownerId ? details?.avatarUrl : undefined)
     }));
     const own = participants?.find(person => person.id === details?.ownerId);
@@ -76,7 +78,7 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
     }
   }
 
-  function presence(snapshot, at) {
+  function presence(snapshot, at, rosterTime = clock ? clock.estimate(at) : { at }) {
     if (at < lastPresenceAt) return;
     if (!snapshot.active) {
       if (active && snapshot.channelId && active !== snapshot.channelId) return;
@@ -106,7 +108,8 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
     }
     if (snapshot.battle) processRound(snapshot.battle, at);
     publish({
-      type: 'presence', active: true, channelId, at, participants, ongoing,
+      type: 'presence', active: true, channelId, at, rosterAt: rosterTime?.at ?? null, participants, ongoing,
+      rosterLatestAt: rosterTime?.latestAt,
       startedAt: snapshot.startedAt, finishedBattleId: snapshot.finishedBattleId,
     });
     for (const [, entry] of waiting) {
@@ -137,19 +140,24 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
     if (delayed) {
       pendingPresence.delete(details.liveRoomId);
       if (delayed.ordinary.active || delayed.ordinary.channelId === active) {
-        presence(delayed.ordinary, switched ? Math.max(delayed.at, at) : delayed.at);
+        presence(delayed.ordinary, switched ? Math.max(delayed.at, at) : delayed.at, delayed.rosterTime);
       }
     }
   }
 
   function processLink(ordinary, at) {
-    const eventAt = timestampMs(ordinary.at, at) ?? at;
+    const estimate = clock ? clock.estimate(at) : { at };
+    const adjustedAt = estimate?.at ?? at;
+    const upstreamAt = timestampMs(ordinary.at, adjustedAt);
+    const rosterTime = upstreamAt == null ? estimate ?? null : { at: upstreamAt };
+    // Compare push and HTTP observation times in the same local clock used for presence ordering.
+    const eventAt = upstreamAt == null ? at : at + upstreamAt - adjustedAt;
     if (ordinary.sourceRoomId === details?.liveRoomId) {
-      if (ordinary.active || ordinary.channelId === active) return presence(ordinary, eventAt);
+      if (ordinary.active || ordinary.channelId === active) return presence(ordinary, eventAt, rosterTime);
     } else {
       const last = pendingPresence.get(ordinary.sourceRoomId);
       if (!last || eventAt >= last.at) {
-        pendingPresence.set(ordinary.sourceRoomId, { ordinary, at: eventAt });
+        pendingPresence.set(ordinary.sourceRoomId, { ordinary, at: eventAt, rosterTime });
         if (pendingPresence.size > 5) pendingPresence.delete(pendingPresence.keys().next().value);
       }
     }
