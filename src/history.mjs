@@ -11,6 +11,8 @@ import { NotificationSettingsError } from './notification-settings.mjs';
 const assets = new Map([
   ['/', ['../public/index.html', 'text/html; charset=utf-8']],
   ['/app.css', ['../public/app.css', 'text/css; charset=utf-8']],
+  ['/theme.js', ['../public/theme.js', 'text/javascript; charset=utf-8']],
+  ['/logo.png', ['../public/logo.png', 'image/png']],
   ['/app.mjs', ['../public/app.mjs', 'text/javascript; charset=utf-8']],
   ['/settings/notifications', ['../public/notification-settings.html', 'text/html; charset=utf-8']],
   ['/notification-settings.mjs', ['../public/notification-settings.mjs', 'text/javascript; charset=utf-8']],
@@ -24,7 +26,7 @@ const imageSources = DOUYIN_AVATAR_DOMAINS
 
 const responseHeaders = {
   'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src " + imageSources + "; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' " + imageSources + "; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
 };

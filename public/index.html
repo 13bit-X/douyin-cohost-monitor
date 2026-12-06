@@ -4,16 +4,23 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>抖音连麦监控</title>
+    <script src="./theme.js"></script>
     <link rel="stylesheet" href="./app.css">
+    <link rel="icon" href="./logo.png" type="image/png">
     <script type="module" src="./app.mjs"></script>
   </head>
   <body>
     <header class="site-header">
       <div class="layout site-header-inner">
         <div class="brand"><span class="brand-mark" aria-hidden="true"></span>抖音连麦监控</div>
-        <div class="site-meta">
-          <span class="timezone">北京时间 UTC+8</span>
-          <span class="site-version">v{{version}}</span>
+        <div class="site-tools">
+          <button class="theme-switch" type="button" role="switch" aria-checked="true" hidden>
+            <span class="anchor-switch-track" aria-hidden="true"></span>暗色主题
+          </button>
+          <div class="site-meta">
+            <span class="timezone">北京时间 UTC+8</span>
+            <span class="site-version">v{{version}}</span>
+          </div>
         </div>
       </div>
     </header>
