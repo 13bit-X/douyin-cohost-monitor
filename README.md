@@ -86,6 +86,12 @@ npm.cmd start
 
 本地数据库在 `data/history.sqlite3`，可通过 `DATA_DIR` 指定其他目录。`PORT` 默认 `8080`。升级后统一使用直连采集，可从旧配置中移除 `DOUYIN_TRANSPORT` 和 `CHROMIUM_EXECUTABLE_PATH`。
 
+## 网页实时同步
+
+服务端发现主播状态或连麦记录变化后，通过 SSE 通知前台网页读取最新数据。切到后台时，网页会释放实时连接，回到前台后自动补查。前台页面连续 15 秒未刷新时也会补查一次，以同步其他页面修改的监控设置等变化。
+
+自动更新保留当前主播筛选、每页条数和页码。连接中断时，页面显示重连提示并保留已加载的数据。重连后，页面自动同步最新数据，也可以随时点击「刷新」。
+
 ## 配置抖音 Cookie
 
 在 Edge 开发者工具的「网络」中选中发往 `https://live.douyin.com/` 的直播间请求，复制请求头中的 Cookie 值。在监控页点击「Cookie 设置」，粘贴后保存。采集会切换到新会话。点击「清除 Cookie」会暂停直播采集，仍可查看主播和历史。网页只显示是否已配置。
@@ -115,4 +121,5 @@ DOYIN_COOKIE='cookie_name=value; another_cookie=value'
 - `src/main.mjs` 启动服务，`collector/` 提供 HTTP 和 WebSocket 直连，`src/douyin-direct.mjs` 调度采集，`src/douyin-room-verification.mjs` 验证新增主播，`src/douyin-snapshot.mjs` 与 `src/protocol.mjs` 分别解析名单和实时消息。
 - `src/monitor.mjs` 管理连麦状态、SQLite 与推送。`src/history.mjs` 提供历史网页和 API，前端在 `public/`。
 - `test/` 使用合成数据覆盖跨房主播判断、观众互动排除、通知去重、重启与逐轮结算。实测结果在 [免登录直播间检测实测](docs/anonymous-live-validation.md)。
+- 在 Windows 的 Edge 158 中通过 Playwright MCP 打开本机合成数据页面，筛选主播并翻到第 3 页，再注入连麦开始和结束。两次变化在约 0.15 秒内反映到页面，筛选和分页保持原值。强制断开实时连接，在断线期间注入新记录，验证提示、旧数据保留和自动重连后的同步。另验证 PK 倒计时自然结束后自动退出 PK 状态。`npm.cmd test` 覆盖实时事件和提交后的接口读数。
 - 普通连麦的开始时刻与 ntfy 客户端接收时间还需对照真实样本验收 10 秒目标。当前识别已知 PK 结算，「比拼」作为独立模式的结算信号仍待验证。

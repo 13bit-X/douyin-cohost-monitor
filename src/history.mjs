@@ -151,6 +151,7 @@ async function saveRoom(request, response, { monitor, logger, onMonitoringChange
 
 export function createHistoryServer({
   monitor, logger = console, onMonitoringChanged, resolveRoom, cookieSettings, replaceCookies, notificationSettings,
+  signal,
 }) {
   const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => {
     const file = readFileSync(new URL(filename, import.meta.url));
@@ -158,6 +159,49 @@ export function createHistoryServer({
     return [route, { mime, body }];
   }));
   let savingCookie = false;
+  const eventStreams = new Set();
+  let stopDashboardEvents;
+  let heartbeat;
+
+  function broadcast(frame) {
+    for (const stream of eventStreams) {
+      if (stream.destroyed || stream.writableEnded) continue;
+      if (stream.writableNeedDrain) stream.destroy();
+      else stream.write(frame);
+    }
+  }
+
+  function openEventStream(response) {
+    if (signal?.aborted) {
+      response.writeHead(503, responseHeaders).end();
+      return;
+    }
+    response.writeHead(200, {
+      ...responseHeaders,
+      'Cache-Control': 'no-store, no-transform',
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'X-Accel-Buffering': 'no',
+    });
+    eventStreams.add(response);
+    response.once('close', () => {
+      eventStreams.delete(response);
+      if (eventStreams.size) return;
+      stopDashboardEvents?.();
+      stopDashboardEvents = undefined;
+      clearInterval(heartbeat);
+    });
+    if (eventStreams.size === 1) {
+      stopDashboardEvents = monitor.subscribeDashboard(() => broadcast('event: update\ndata: {}\n\n'));
+      heartbeat = setInterval(() => broadcast(': keep-alive\n\n'), 15_000);
+      heartbeat.unref();
+    }
+    response.write('retry: 1000\nevent: ready\ndata: {}\n\n');
+  }
+
+  function closeEventStreams() {
+    for (const stream of eventStreams) stream.end();
+  }
+  signal?.addEventListener('abort', closeEventStreams, { once: true });
 
   async function updateCookie(request, response) {
     const body = await readJson(request, response, 32_800);
@@ -198,7 +242,7 @@ export function createHistoryServer({
     }
   }
 
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
     const { method } = request;
 
     let url;
@@ -210,6 +254,11 @@ export function createHistoryServer({
     }
 
     try {
+      if (url.pathname === '/api/events') {
+        if (method === 'GET') openEventStream(response);
+        else sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: 'GET' });
+        return;
+      }
       if (url.pathname === '/api/settings/notifications' && notificationSettings) {
         if (method === 'PUT') {
           const body = await readJson(request, response, 16_384);
@@ -315,4 +364,6 @@ export function createHistoryServer({
       sendJson(response, method, 500, { error: '暂时无法处理监控请求' });
     }
   });
+  server.once('close', () => signal?.removeEventListener('abort', closeEventStreams));
+  return server;
 }

@@ -48,7 +48,7 @@ async function main() {
   const shutdown = new AbortController();
   let collector;
   const server = createHistoryServer({
-    monitor, onMonitoringChanged: () => collector?.refresh(),
+    monitor, signal: shutdown.signal, onMonitoringChanged: () => collector?.refresh(),
     resolveRoom: input => collector?.resolveRoom(input),
     cookieSettings, notificationSettings,
     replaceCookies: (cookies, save) => collector?.replaceCookies(cookies, save),

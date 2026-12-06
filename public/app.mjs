@@ -73,6 +73,7 @@ let nextCursor;
 let renderedRoomOptions;
 let renderedAnchors;
 let timerClock;
+let pkExpiresAt = Infinity;
 let anchorRooms = [];
 let editingAnchor;
 let monitoringEnabled;
@@ -80,6 +81,14 @@ let monitoringPending = false;
 let historyRetentionDays;
 let cookieConfigured;
 let cookieRead;
+let refreshPending = false;
+let refreshTimer;
+let reconciliationTimer;
+let liveEvents;
+let reconnectTimer;
+let liveConnected = false;
+let reconnecting = false;
+let connectionGeneration = 0;
 const monitoringRequests = new Set();
 const monitoringErrors = new Set();
 
@@ -683,6 +692,10 @@ removeForm.addEventListener('submit', async event => {
 function updateTimers() {
   if (!timerClock) return;
   const now = timerClock.sampledAt + (performance.now() - timerClock.receivedAt);
+  if (now >= pkExpiresAt) {
+    pkExpiresAt = Infinity;
+    scheduleRefresh();
+  }
   for (const timer of anchorList.querySelectorAll('[data-target]')) {
     const target = Number(timer.dataset.target);
     const seconds = Math.max(0, timer.dataset.direction === 'down'
@@ -787,29 +800,80 @@ async function saveCookie(cookie) {
   }
 }
 
+function scheduleRefresh(delay = 100) {
+  refreshPending = true;
+  if (currentRequest || refreshTimer !== undefined || document.hidden) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = undefined;
+    if (refreshPending && !currentRequest && !document.hidden) void load({ automatic: true });
+  }, delay);
+}
+
+function connectLiveUpdates() {
+  if (liveEvents || document.hidden) return;
+  const events = liveEvents = new EventSource(new URL('./api/events', import.meta.url));
+  events.addEventListener('ready', () => {
+    if (liveEvents !== events) return;
+    liveConnected = true;
+    connectionGeneration++;
+    scheduleRefresh();
+  });
+  events.addEventListener('update', () => {
+    if (liveEvents === events) scheduleRefresh();
+  });
+  events.addEventListener('error', () => {
+    if (liveEvents !== events) return;
+    liveConnected = false;
+    if (!reconnecting) {
+      reconnecting = true;
+      status.setAttribute('aria-live', 'polite');
+      status.classList.add('status-error');
+      status.textContent = '连接中断，正在重连…';
+    }
+    if (events.readyState === EventSource.CLOSED) {
+      // EventSource retries transport failures, but some HTTP failures close the stream.
+      disconnectLiveUpdates();
+      reconnectTimer = setTimeout(connectLiveUpdates, 2000);
+    }
+  });
+}
+
+function disconnectLiveUpdates() {
+  clearTimeout(reconnectTimer);
+  liveEvents?.close();
+  liveEvents = undefined;
+  liveConnected = false;
+}
+
 async function load({ queryChanged = false, automatic = false, cursors = queryChanged ? [''] : pageCursors } = {}) {
+  clearTimeout(refreshTimer);
+  clearTimeout(reconciliationTimer);
+  refreshTimer = undefined;
+  refreshPending = false;
   currentRequest?.abort();
   const request = new AbortController();
   currentRequest = request;
+  const generation = connectionGeneration;
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
-  status.setAttribute('aria-live', automatic ? 'off' : 'polite');
+  status.setAttribute('aria-live', automatic && !reconnecting ? 'off' : 'polite');
   if (queryChanged) {
     pageCursors = cursors;
     nextCursor = null;
     renderedSessions = undefined;
     sessionList.replaceChildren();
     total.textContent = active.textContent = settled.textContent = '—';
-    status.textContent = '正在加载记录…';
+    if (!reconnecting) status.textContent = '正在加载记录…';
   }
   anchorList.setAttribute('aria-busy', 'true');
   sessionList.setAttribute('aria-busy', 'true');
-  refreshButton.disabled = true;
-  renderPagination(true);
+  if (!automatic) refreshButton.disabled = true;
+  renderPagination(!automatic);
   const params = new URLSearchParams({ limit: limitFilter.value });
   if (roomFilter.value) params.set('roomId', roomFilter.value);
   const before = cursors.at(-1);
   if (before) params.set('before', before);
   let pageLoadFailed = false;
+  let retryRefresh = false;
 
   try {
     const [roomData, sessionData] = await Promise.all([
@@ -825,6 +889,9 @@ async function load({ queryChanged = false, automatic = false, cursors = queryCh
     renderRooms(rooms, removedHistoryRooms);
     renderAnchors(rooms);
     if (Number.isFinite(sampledAt)) timerClock = { sampledAt, receivedAt };
+    // The room API keeps a PK active through the three seconds after its countdown.
+    pkExpiresAt = rooms.reduce((earliest, room) => room.timer?.direction === 'down'
+      ? Math.min(earliest, room.timer.target + 3001) : earliest, Infinity);
     updateTimers();
     if (roomFilter.value !== (params.get('roomId') ?? '')) {
       void load({ queryChanged: true });
@@ -833,22 +900,33 @@ async function load({ queryChanged = false, automatic = false, cursors = queryCh
     pageCursors = cursors;
     nextCursor = sessionData.nextCursor;
     renderSessions(sessionData.sessions);
-    status.classList.remove('status-error');
-    status.textContent = '更新于 ' + clock.format(new Date());
+    if (liveConnected && generation === connectionGeneration) reconnecting = false;
+    if (!reconnecting) {
+      status.classList.remove('status-error');
+      status.textContent = '更新于 ' + clock.format(new Date());
+    }
   } catch (error) {
     if (currentRequest !== request || error.name === 'AbortError') return;
     pageLoadFailed = cursors !== pageCursors;
-    status.classList.add('status-error');
-    status.textContent = renderedAnchors !== undefined
-      ? '刷新失败，主播卡片显示上次读取的状态。'
-      : '暂时无法读取主播状态和记录，请稍后刷新。';
+    retryRefresh = automatic || reconnecting;
+    if (!reconnecting) {
+      status.classList.add('status-error');
+      status.textContent = renderedAnchors !== undefined
+        ? '刷新失败，主播卡片显示上次读取的状态。'
+        : '暂时无法读取主播状态和记录，请稍后刷新。';
+    }
   } finally {
     if (currentRequest === request) {
+      currentRequest = undefined;
       anchorList.setAttribute('aria-busy', 'false');
       sessionList.setAttribute('aria-busy', 'false');
       refreshButton.disabled = false;
       renderPagination();
       if (pageLoadFailed) pageLabel.textContent += ' · 加载失败';
+      // Reconcile settings and other changes that are outside the live stream.
+      reconciliationTimer = setTimeout(scheduleRefresh, 15_000);
+      if (refreshPending) scheduleRefresh();
+      else if (retryRefresh && liveConnected) scheduleRefresh(2000);
     }
   }
 }
@@ -1002,7 +1080,17 @@ limitFilter.addEventListener('change', () => { void load({ queryChanged: true })
 previousPage.addEventListener('click', () => { void load({ cursors: pageCursors.slice(0, -1) }); });
 nextPage.addEventListener('click', () => { void load({ cursors: [...pageCursors, nextCursor] }); });
 setInterval(updateTimers, 250);
-setInterval(() => {
-  if (document.visibilityState === 'visible' && !refreshButton.disabled) void load({ automatic: true });
-}, 15000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    // Background tabs should release their HTTP/1.1 connection slots for the active tab.
+    disconnectLiveUpdates();
+    return;
+  }
+  connectLiveUpdates();
+  updateTimers();
+  if (refreshPending) scheduleRefresh();
+});
+window.addEventListener('pagehide', disconnectLiveUpdates);
+window.addEventListener('pageshow', connectLiveUpdates);
+connectLiveUpdates();
 void load();

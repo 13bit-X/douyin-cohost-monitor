@@ -377,6 +377,61 @@ test('连麦历史翻页保留直播间筛选，同一时间的记录不会漏�
   assert.equal((await fetch(endpoint + 'before=invalid')).status, 400);
 });
 
+test('实时订阅收到已写入的主播状态与连麦记录，重连可读取最新状态', async t => {
+  const { monitor } = setup(t, { rooms: ['1001'] });
+  const shutdown = new AbortController();
+  const server = createHistoryServer({ monitor, signal: shutdown.signal });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  t.after(() => {
+    shutdown.abort();
+    return new Promise(resolve => server.close(resolve));
+  });
+
+  async function subscribe() {
+    const response = await fetch(base + '/api/events', { signal: AbortSignal.timeout(3000) });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    return {
+      reader,
+      async next() {
+        while (!buffer.includes('\n\n')) {
+          const { done, value } = await reader.read();
+          if (done) return null;
+          buffer += value;
+        }
+        const end = buffer.indexOf('\n\n');
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        return frame.match(/^event: (.+)$/m)?.[1];
+      },
+    };
+  }
+
+  const rooms = async () => (await (await fetch(base + '/api/rooms')).json()).rooms;
+  const sessions = async () => (await (await fetch(base + '/api/sessions?roomId=1001')).json()).sessions;
+  const first = await subscribe();
+  assert.equal(await first.next(), 'ready');
+  monitor.ingest(event('profile', { broadcasting: true }));
+  assert.equal(await first.next(), 'update');
+  assert.equal((await rooms())[0].live, true);
+  monitor.ingest(event('presence', { active: true, at: ORIGIN + 1 }));
+  assert.equal(await first.next(), 'update');
+  assert.equal((await rooms())[0].active, true);
+  assert.equal((await sessions())[0].channelId, '2001');
+
+  await first.reader.cancel();
+  monitor.ingest(event('presence', { active: false, at: ORIGIN + 2 }));
+  const second = await subscribe();
+  assert.equal(await second.next(), 'ready');
+  assert.equal((await rooms())[0].active, false);
+  assert.ok((await sessions())[0].endedAt);
+  shutdown.abort();
+  assert.equal(await second.next(), null);
+});
+
 test('网页支持单房间和全局暂停，恢复时保留房间设置和原会话', async (t) => {
   const { monitor, messages } = setup(t, { rooms: ['1001', '1002'] });
   const server = createHistoryServer({ monitor });

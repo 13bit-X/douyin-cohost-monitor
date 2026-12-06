@@ -295,6 +295,17 @@ export function createMonitor({
 }) {
   const db = new DatabaseSync(databasePath);
   const douyinClock = createDouyinClock();
+  const dashboardListeners = new Set();
+
+  function subscribeDashboard(listener) {
+    dashboardListeners.add(listener);
+    return () => dashboardListeners.delete(listener);
+  }
+
+  function dashboardChanged() {
+    for (const listener of dashboardListeners) listener();
+  }
+
   createSchema(db);
   // Upstream time orders calibrated observations across rooms. Use local time when either lacks it.
   const newerRosterObservation = `CASE
@@ -355,7 +366,7 @@ export function createMonitor({
         observed_at = excluded.observed_at
       WHERE excluded.observed_at >= room_profiles.observed_at`),
     profiles: db.prepare('SELECT room_id, anchor, avatar_url FROM room_profiles'),
-    profile: db.prepare('SELECT anchor FROM room_profiles WHERE room_id = ?'),
+    profile: db.prepare('SELECT anchor, avatar_url FROM room_profiles WHERE room_id = ?'),
     attachRoom: db.prepare(`INSERT INTO session_rooms VALUES (?, ?, ?)
       ON CONFLICT(session_id, room_id) DO UPDATE SET anchor = excluded.anchor
       WHERE excluded.anchor != ''`),
@@ -477,12 +488,14 @@ export function createMonitor({
 
   function setEntryState(roomId, state) {
     if (!configuredIds.has(roomId)) return;
+    const previous = entryStates.get(roomId);
     if (state) entryStates.set(roomId, state);
     else entryStates.delete(roomId);
     if (state === 'mismatch') {
       liveRooms.delete(roomId);
       availability.delete(roomId);
     }
+    if (previous !== entryStates.get(roomId)) dashboardChanged();
   }
 
   function addRoom({ roomId: entryId, anchor, ownerId, avatarUrl, broadcasting, pending }) {
@@ -625,6 +638,7 @@ export function createMonitor({
       db.exec('ROLLBACK');
       throw error;
     }
+    dashboardChanged();
   }
 
   function isMonitoringEnabled() {
@@ -883,11 +897,20 @@ export function createMonitor({
     if (entryStates.get(event.roomId) === 'mismatch') return;
     event.entryId = entryId;
     if (event.type === 'profile') {
-      if (event.anchorId) queries.setOwner.run(event.roomId, event.anchorId);
+      const ownerChanged = event.anchorId && queries.setOwner.run(event.roomId, event.anchorId).changes > 0;
+      let profileChanged = false;
       if (event.anchor || event.anchorAvatarUrl) {
-        queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl ?? null, event.at);
+        const previous = queries.profile.get(event.roomId);
+        const result = queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl ?? null, event.at);
+        profileChanged = result.changes > 0 && (!previous ||
+          (event.anchor && event.anchor !== previous.anchor) ||
+          (event.anchorAvatarUrl && event.anchorAvatarUrl !== previous.avatar_url));
       }
+      const wasBroadcasting = availability.get(event.roomId)?.broadcasting;
       if (typeof event.broadcasting === 'boolean') setAvailability(event, event.broadcasting);
+      if (ownerChanged || profileChanged || wasBroadcasting !== availability.get(event.roomId)?.broadcasting) {
+        dashboardChanged();
+      }
       return;
     }
     let result;
@@ -905,6 +928,7 @@ export function createMonitor({
       throw error;
     }
     updateLive(event, result?.observed, result?.playing);
+    dashboardChanged();
   }
 
   async function publish(notification, { serverUrl, topic, token }) {
@@ -1064,6 +1088,6 @@ export function createMonitor({
   return {
     ingest, flush, listSessions, listRooms, isEnabled, setEnabled, isMonitoringEnabled, setMonitoringEnabled,
     addRoom, removeRoom, purgeRemovedRooms, listRemovedHistoryRooms: () => queries.removedHistoryRooms.all(),
-    roomIds: () => configuredIds.values(), getRoomEntry, updateRoomEntry, setEntryState, close, douyinClock,
+    roomIds: () => configuredIds.values(), getRoomEntry, updateRoomEntry, setEntryState, subscribeDashboard, close, douyinClock,
   };
 }
