@@ -55,11 +55,11 @@ const clock = new Intl.DateTimeFormat('zh-CN', {
   timeStyle: 'medium',
   hourCycle: 'h23',
 });
+const calendarDate = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  dateStyle: 'medium',
+});
 const scoreFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 20 });
-const notificationLabels = {
-  pending: '待发送', sending: '发送中', sent: '已发送', failed: '发送失败',
-  unknown: '待确认', skipped: '未发送',
-};
 const entryProblems = {
   mismatch: ['房主不符', '这个入口已指向其他主播。'],
   unverified: ['身份待核实', '暂时无法核实这个入口的主播身份。'],
@@ -90,11 +90,11 @@ function element(tag, className, text) {
   return node;
 }
 
-function timeNode(value, fallback = '未获取') {
-  if (value == null) return document.createTextNode(fallback);
+function timeNode(value, format = timestamp) {
+  if (value == null) return document.createTextNode('未获取');
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return document.createTextNode(fallback);
-  const node = element('time', '', timestamp.format(date));
+  if (Number.isNaN(date.getTime())) return document.createTextNode('未获取');
+  const node = element('time', '', format.format(date));
   node.dateTime = date.toISOString();
   return node;
 }
@@ -129,7 +129,26 @@ function personForScore(participants, score) {
   return legacy && (!score.id || !legacy.id) ? legacy : undefined;
 }
 
-function personName(name, avatarUrl, { className, roomId, liveRoomId } = {}) {
+const fullNamePopover = element('div', 'full-name-popover');
+fullNamePopover.popover = 'auto';
+document.body.append(fullNamePopover);
+window.addEventListener('scroll', () => {
+  if (fullNamePopover.matches(':popover-open')) fullNamePopover.hidePopover();
+}, { passive: true });
+
+function revealFullName(label) {
+  if (fullNamePopover.matches(':popover-open')) fullNamePopover.hidePopover();
+  fullNamePopover.textContent = label.textContent;
+  fullNamePopover.showPopover({ source: label });
+  const bounds = label.getBoundingClientRect();
+  const left = Math.min(bounds.left, document.documentElement.clientWidth - fullNamePopover.offsetWidth - 8);
+  const top = bounds.bottom + fullNamePopover.offsetHeight + 8 > window.innerHeight
+    ? bounds.top - fullNamePopover.offsetHeight - 4 : bounds.bottom + 4;
+  fullNamePopover.style.left = Math.max(8, left) + 'px';
+  fullNamePopover.style.top = Math.max(8, top) + 'px';
+}
+
+function personName(name, avatarUrl, { className, roomId, liveRoomId, history = false } = {}) {
   const person = element('span', className ? 'person-name ' + className : 'person-name');
   const avatar = element('span', 'person-avatar');
   const placeholder = element('span', 'avatar-placeholder', Array.from(name.trim())[0] || '·');
@@ -156,11 +175,18 @@ function personName(name, avatarUrl, { className, roomId, liveRoomId } = {}) {
   const url = isRoomId(roomId) ? roomUrl(roomId)
     : /^[1-9]\d{0,24}$/.test(liveRoomId ?? '')
       ? 'https://webcast.amemv.com/douyin/webcast/reflow/' + liveRoomId : null;
-  const label = element(url ? 'a' : 'span', 'person-text', name);
+  const label = element(url ? 'a' : history ? 'button' : 'span', 'person-text', name);
   if (url) {
     label.href = url;
     label.target = '_blank';
     label.rel = 'noopener noreferrer';
+  } else if (history) {
+    label.type = 'button';
+    label.title = name;
+    label.addEventListener('click', (event) => {
+      event.preventDefault();
+      revealFullName(label);
+    });
   }
   person.append(avatar, label);
   return person;
@@ -231,8 +257,10 @@ function scoreList(entries, participants, { grouped = false, ranked = false } = 
       if (!missing) previousScore = score.score;
       personLabel.append(element('span', 'score-rank', missing ? '' : rank + '.'));
     }
-    personLabel.append(nickname ? personName(name, person?.avatarUrl) : element('span', '', name));
-    item.append(personLabel, element('span', missing && !showTeamScore ? 'score-value score-value-missing' : 'score-value', summary));
+    personLabel.append(personName(name, score.avatarUrl || person?.avatarUrl, { history: true }));
+    const points = element('span', missing && !showTeamScore ? 'score-value score-value-missing' : 'score-value', summary);
+    points.title = summary;
+    item.append(personLabel, points);
     list.append(item);
   }
   return list;
@@ -308,19 +336,34 @@ function roundScores(scores, participants, host) {
   return groups;
 }
 
-function roundCard(round, index, endedAt, participants, host) {
-  const card = element('li', 'round-card');
-  card.append(element('h3', '', '第 ' + (index + 1) + ' 轮 · ' + round.mode));
+function roundKind(round) {
+  if (round.mode !== 'PK') return round.mode;
+  if (round.scores.some(score => score.team != null)) return '组队 PK';
+  if (round.scores.length > 2) return '多人 PK';
+  return round.scores.length === 2 ? '双人 PK' : 'PK';
+}
+
+function durationLabel(milliseconds) {
+  const seconds = Math.max(0, Math.round(milliseconds / 1000));
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return minutes ? minutes + ' 分 ' + String(remainder).padStart(2, '0') + ' 秒' : remainder + ' 秒';
+}
+
+function roundCard(round, index, kind, endedAt, participants, host) {
+  const card = element('li', 'history-round');
+  card.append(element('h3', '', '第 ' + (index + 1) + ' 轮 · ' + kind));
   const timing = element('p', 'round-meta');
   if (round.settledAt) {
-    timing.append('结算 ', timeNode(round.settledAt));
+    timing.append(timeNode(round.settledAt, clock), ' 结算');
+    if (round.startedAt) timing.append(' · ', durationLabel(Date.parse(round.settledAt) - Date.parse(round.startedAt)));
   } else if (round.startedAt) {
-    timing.append('开始 ', timeNode(round.startedAt));
+    timing.append(timeNode(round.startedAt, clock), ' 开始');
   }
   if (timing.childNodes.length) card.append(timing);
   if (!round.scores.length) {
-    const closed = round.settledAt || endedAt;
-    card.append(element('p', 'round-note', closed ? '结算分数未获取' : '等待结算'));
+    const note = round.settledAt ? '结算比分未获取' : endedAt ? '结算未采集' : '等待结算';
+    card.append(element('p', 'round-note', note));
     return card;
   }
 
@@ -328,50 +371,57 @@ function roundCard(round, index, endedAt, participants, host) {
   return card;
 }
 
+function sessionTiming(session) {
+  const start = session.startedAt || session.firstSeenAt;
+  const date = element('span', 'session-date');
+  if (!session.startedAt) date.append('首次发现 ');
+  date.append(timeNode(start));
+  if (session.endedAt) {
+    const sameDate = calendarDate.format(new Date(start)) === calendarDate.format(new Date(session.endedAt));
+    date.append('–', timeNode(session.endedAt, sameDate ? clock : timestamp));
+  }
+  const startTime = Date.parse(start);
+  if (Number.isFinite(startTime)) {
+    const elapsed = element('span', '', durationLabel((session.endedAt ? Date.parse(session.endedAt) : Date.now()) - startTime));
+    if (!session.endedAt) elapsed.dataset.sessionStart = startTime;
+    date.append(' · ', session.startedAt ? '' : '已观测 ', elapsed);
+  }
+  return date;
+}
+
 function sessionCard(session, open) {
   const { host, peers, primary, hostPerson } = showPeople(session);
-  const details = element('details', 'session');
-  details.dataset.sessionId = session.id;
-  details.open = open;
+  const kinds = session.rounds.map(roundKind);
+  const hasRounds = kinds.length > 0;
+  const entry = element(hasRounds ? 'details' : 'article', 'session');
+  entry.dataset.sessionId = session.id;
+  if (hasRounds) entry.open = open;
 
-  const summary = element('summary');
-  const anchor = personName(host.name, host.avatarUrl, { className: 'session-anchor' });
-  const partners = element('span', 'session-partner');
-  if (peers.length) {
-    partners.append(element('span', 'session-partner-label', '与'));
-    for (const peer of peers) partners.append(personName(peer.name, peer.avatarUrl));
-  } else {
-    partners.append('对方待识别');
-  }
+  const summary = element(hasRounds ? 'summary' : 'header', 'session-summary');
+  const people = element('span', 'session-people');
+  people.append(personName(host.name, host.avatarUrl, { className: 'session-anchor', history: true }));
+  for (const peer of peers) people.append(personName(peer.name, peer.avatarUrl, { history: true }));
+  if (!peers.length) people.append(element('span', 'session-unknown', '对方待识别'));
+
   const chips = element('span', 'session-tags');
-  chips.append(
-    element('span', session.endedAt ? 'chip' : 'chip chip-active', session.endedAt ? '已结束' : '进行中'),
-    element('span', session.kind === '普通连麦' ? 'chip' : 'chip chip-pk', session.kind),
-  );
-  const date = element('span', 'session-date');
-  date.append(
-    timeNode(session.startedAt || session.firstSeenAt),
-    element('span', '', session.startedAt ? '开始时间' : '首次发现'),
-  );
-  summary.append(anchor, chips, date, partners);
-
-  const detail = element('div', 'session-detail');
-  const facts = element('dl', 'session-facts');
-  fact(facts, '开始时间', timeNode(session.startedAt));
-  fact(facts, '首次发现', timeNode(session.firstSeenAt));
-  fact(facts, '结束时间', timeNode(session.endedAt, '进行中'));
-  fact(facts, '通知', notificationLabels[session.notificationStatus] || '未获取');
-  detail.append(facts);
-
-  if (session.rounds.length) {
+  if (!session.endedAt) chips.append(element('span', 'chip chip-active', '进行中'));
+  const hasSpecificPK = kinds.some(kind => kind !== 'PK' && kind.endsWith(' PK'));
+  for (const kind of new Set(hasRounds ? kinds : [session.kind])) {
+    if (kind !== 'PK' || !hasSpecificPK) {
+      chips.append(element('span', kind === '普通连麦' ? 'chip' : 'chip chip-pk', kind));
+    }
+  }
+  summary.append(people, chips, sessionTiming(session));
+  entry.append(summary);
+  if (hasRounds) {
     const rounds = element('ol', 'round-list');
+    rounds.setAttribute('aria-label', '逐轮比分');
     const hostIdentity = { id: hostPerson?.id, name: hostPerson?.name || primary?.anchor };
     session.rounds.forEach((round, index) =>
-      rounds.append(roundCard(round, index, session.endedAt, session.participants, hostIdentity)));
-    detail.append(element('h2', 'round-heading', '逐轮结算'), rounds);
+      rounds.append(roundCard(round, index, kinds[index], session.endedAt, session.participants, hostIdentity)));
+    entry.append(rounds);
   }
-  details.append(summary, detail);
-  return details;
+  return entry;
 }
 
 function renderRooms(rooms, removedRooms) {
@@ -641,6 +691,10 @@ function updateTimers() {
     const value = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
     if (timer.textContent !== value) timer.textContent = value;
   }
+  for (const timer of sessionList.querySelectorAll('[data-session-start]')) {
+    const value = durationLabel(now - Number(timer.dataset.sessionStart));
+    if (timer.textContent !== value) timer.textContent = value;
+  }
 }
 
 function renderPagination(loading = false) {
@@ -669,10 +723,25 @@ function renderSessions(sessions) {
   }
 
   const open = new Set([...sessionList.querySelectorAll('details[open]')].map(node => node.dataset.sessionId));
-  const focused = document.activeElement?.closest('details')?.dataset.sessionId;
+  const activeControl = document.activeElement;
+  const focusedEntry = activeControl?.closest('.session');
+  const focusedName = activeControl?.matches('button.person-text') ? activeControl.textContent : null;
+  const nameIndex = focusedName
+    ? [...focusedEntry.querySelectorAll('button.person-text')].indexOf(activeControl) : -1;
+  const openName = fullNamePopover.matches(':popover-open');
+  const restoreName = openName && focusedName === fullNamePopover.textContent;
   const entries = sessions.map(session => sessionCard(session, open.has(String(session.id))));
+  if (openName) fullNamePopover.hidePopover();
   sessionList.replaceChildren(...entries);
-  entries.find(entry => entry.dataset.sessionId === focused)?.querySelector('summary').focus({ preventScroll: true });
+  updateTimers();
+  const replacement = entries.find(entry => entry.dataset.sessionId === focusedEntry?.dataset.sessionId);
+  if (replacement) {
+    const buttons = [...replacement.querySelectorAll('button.person-text')];
+    const name = buttons[nameIndex]?.textContent === focusedName ? buttons[nameIndex]
+      : buttons.find(button => button.textContent === focusedName && button.getClientRects().length);
+    (name ?? replacement.querySelector('summary') ?? buttons[0])?.focus({ preventScroll: true });
+    if (restoreName && name) revealFullName(name);
+  }
 }
 
 async function getJson(path, signal) {
