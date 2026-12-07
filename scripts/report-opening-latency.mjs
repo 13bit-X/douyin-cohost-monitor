@@ -66,23 +66,33 @@ const samples = [...openings.values()].filter(({ commit }) => commit).map(({ com
   const connected = latency?.connected;
   const cohort = commit.ended ? 'ended-before-discovery' : commit.ongoing === true ? 'already-in-progress' :
     !usableStart || commit.ongoing !== false ? 'unknown-start' : connected !== true ? 'no-push-connection' : 'natural-opening';
+  const discoveryToCommit = elapsed(latency?.discovered, mark);
+  const startToDiscovery = usableStart && discoveryToCommit != null ? startToCommit - discoveryToCommit : null;
+  const earlierSignals = (latency?.earlierLinkSignals ?? []).flatMap(({ kind, mark: signalMark }) => {
+    const lead = elapsed(signalMark, latency.discovered);
+    if (lead == null || lead === 0) return [];
+    return [{ kind, lead, afterStart: startToDiscovery != null && startToDiscovery - lead >= uncertainty }];
+  });
   return {
     kind: commit.kind, source: latency?.source ?? 'unknown', cohort, status: result?.status ?? commit.status,
     startToAck: commitToAck != null && usableStart ? startToCommit + commitToAck : null,
     startToCommit: usableStart ? startToCommit : null,
-    discoveryToCommit: elapsed(latency?.discovered, mark),
+    startToDiscovery: startToDiscovery >= 0 ? startToDiscovery : null,
+    discoveryToCommit,
     rosterWait: elapsed(latency?.discovered, latency?.rosterStarted),
     rosterQuery: elapsed(latency?.rosterStarted, latency?.rosterFinished),
     commitToRequest: elapsed(mark, request?.mark),
     requestToAck: result?.status === 'sent' ? elapsed(latestRequest?.mark, result.mark) : null,
     clockUncertainty: usableStart ? uncertainty : null,
+    transport: result?.transport,
+    earlierSignals,
   };
 });
 
 function report(group) {
   const statuses = {};
   for (const row of group) statuses[row.status] = (statuses[row.status] ?? 0) + 1;
-  const metrics = ['startToAck', 'startToCommit', 'discoveryToCommit', 'rosterWait', 'rosterQuery',
+  const metrics = ['startToAck', 'startToCommit', 'startToDiscovery', 'discoveryToCommit', 'rosterWait', 'rosterQuery',
     'commitToRequest', 'requestToAck', 'clockUncertainty'];
   return { count: group.length, statuses, ...Object.fromEntries(metrics.map(key => [key, summarize(group.map(row => row[key]))])) };
 }
@@ -93,6 +103,23 @@ function groupBy(key, group) {
 }
 
 const natural = samples.filter(row => row.cohort === 'natural-opening');
+const acknowledgedWithTransport = natural.filter(row => row.status === 'sent' && row.transport);
+const connections = Object.fromEntries(['new', 'reused', 'unknown'].map(label => {
+  const group = acknowledgedWithTransport.filter(row => row.transport.connection === label);
+  const measures = ['socketWaitMs', 'connectMs', 'responseHeadersMs'];
+  return [label, { count: group.length, requestToAck: summarize(group.map(row => row.requestToAck)),
+    ...Object.fromEntries(measures.map(key => [key, summarize(group.map(row => row.transport[key]))])) }];
+}));
+const earlierSignals = Object.fromEntries(['roster-hint', 'invite', 'unknown'].map(kind => {
+  const openings = natural.filter(row => row.earlierSignals.some(signal => signal.kind === kind));
+  const earliestLeads = openings.map(row => Math.max(...row.earlierSignals.filter(signal => signal.kind === kind)
+    .map(signal => signal.lead)));
+  const afterStartLeads = openings.flatMap(row => {
+    const leads = row.earlierSignals.filter(signal => signal.kind === kind && signal.afterStart).map(signal => signal.lead);
+    return leads.length ? [Math.max(...leads)] : [];
+  });
+  return [kind, { earliestLead: summarize(earliestLeads), leadAfterConfidentStart: summarize(afterStartLeads) }];
+}));
 console.log(JSON.stringify({ runs: runs.size, malformedLines, rosterResults,
   naturalOpening: report(natural), naturalByKind: groupBy('kind', natural), naturalBySource: groupBy('source', natural),
-  cohorts: groupBy('cohort', samples) }, null, 2));
+  cohorts: groupBy('cohort', samples), diagnostics: { connections, earlierSignals } }, null, 2));

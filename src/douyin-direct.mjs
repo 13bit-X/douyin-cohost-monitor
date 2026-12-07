@@ -3,7 +3,7 @@ import { createRosterRefreshPolicy } from './douyin-roster-refresh.mjs';
 import { verifyRoomPage } from './douyin-room-verification.mjs';
 import { readHostRoster, readRoomDetails } from './douyin-snapshot.mjs';
 import { startDouyinWorker } from './douyin-worker.mjs';
-import { decodeBattle, decodeLinkMessage } from './protocol.mjs';
+import { decodeBattle, decodeLinkMessage, describeUnconfirmedLinkMessage } from './protocol.mjs';
 
 const OFFLINE_INTERVAL = 60_000;
 const IDLE_INTERVAL = 8000;
@@ -13,6 +13,8 @@ const HTTP_RATE_LIMIT_DELAY = 120_000;
 const MAX_PROFILE_CONCURRENCY = 4;
 const MAX_PROFILE_STARTS_PER_SECOND = 2;
 const ROUND_TIMEOUT = 14_000;
+const LINK_SIGNAL_MAX_AGE = 14_000;
+const LINK_SIGNAL_MAX_CHANNELS = 16;
 const NETWORK_FAILURES = new Set(['dns', 'connect', 'tls', 'proxy_http', 'transport', 'request_timeout']);
 
 export async function observeDouyinDirect({
@@ -39,8 +41,28 @@ export async function observeDouyinDirect({
 
   const timingMark = at => measureLatency ? { at: at ?? Date.now(), mono: performance.now() } : undefined;
 
-  function discovery(state, source, mark) {
-    return mark ? { source, discovered: mark, connected: state.connected === true } : undefined;
+  function discovery(state, source, mark, channelId) {
+    if (!mark) return;
+    const signals = state.linkSignals?.get(channelId);
+    const earlierLinkSignals = signals ? [...signals].filter(([, earlier]) =>
+      earlier.mono < mark.mono && mark.mono - earlier.mono <= LINK_SIGNAL_MAX_AGE)
+      .map(([kind, mark]) => ({ kind, mark })) : [];
+    return { source, discovered: mark, connected: state.connected === true,
+      ...(earlierLinkSignals.length && { earlierLinkSignals }) };
+  }
+
+  function rememberLinkSignal(state, message, mark) {
+    const cue = describeUnconfirmedLinkMessage(message);
+    if (!cue || cue.sourceRoomId !== state.details.liveRoomId) return;
+    state.linkSignals ??= new Map();
+    let signals = state.linkSignals.get(cue.channelId);
+    if (!signals) {
+      signals = new Map();
+      state.linkSignals.set(cue.channelId, signals);
+      if (state.linkSignals.size > LINK_SIGNAL_MAX_CHANNELS) state.linkSignals.delete(state.linkSignals.keys().next().value);
+    }
+    const earlier = signals.get(cue.kind);
+    if (!earlier || mark.mono - earlier.mono > LINK_SIGNAL_MAX_AGE) signals.set(cue.kind, mark);
   }
 
   function watching(state) {
@@ -107,7 +129,7 @@ export async function observeDouyinDirect({
     let snapshot;
     const started = performance.now();
     const rosterStarted = timingMark();
-    const rosterDiscovery = ticket.latency ?? discovery(state, 'roster-fallback', rosterStarted);
+    const rosterDiscovery = ticket.latency ?? discovery(state, 'roster-fallback', rosterStarted, channelId);
     let rosterFinished;
     let rosterStatus = 'error';
     try {
@@ -174,15 +196,19 @@ export async function observeDouyinDirect({
       const message = { method, payload: Buffer.from(payload, 'base64') };
       const ordinary = decodeLinkMessage(message);
       if (ordinary) {
-        if (state.observer.processLink(ordinary, at, discovery(state, 'link-push', received))) {
+        if (!ordinary.active && ordinary.sourceRoomId === state.details.liveRoomId) state.linkSignals?.delete(ordinary.channelId);
+        if (state.observer.processLink(ordinary, at, discovery(state, 'link-push', received, ordinary.channelId))) {
           state.membershipRevision++;
           if (ordinary.active) state.policy.confirmMembershipPush(ordinary.channelId, at);
         }
-      } else if (/^(?:Webcast)?LinkMessage$/.test(method) && at - (state.lastMembershipHint ?? 0) >= 4000) {
-        state.lastMembershipHint = at;
-        const channel = state.observer.activeChannel();
-        if (channel) hintRoster(state, channel, 'membership update', discovery(state, 'membership-hint', received));
-        else requestProfile(state, at);
+      } else if (/^(?:Webcast)?LinkMessage$/.test(method)) {
+        if (received) rememberLinkSignal(state, message, received);
+        if (at - (state.lastMembershipHint ?? 0) >= 4000) {
+          state.lastMembershipHint = at;
+          const channel = state.observer.activeChannel();
+          if (channel) hintRoster(state, channel, 'membership update', discovery(state, 'membership-hint', received, channel));
+          else requestProfile(state, at);
+        }
       }
       const round = decodeBattle(message);
       if (round && (!round.sourceRoomId || round.sourceRoomId === state.details?.liveRoomId)) {
@@ -198,7 +224,7 @@ export async function observeDouyinDirect({
           }
         } else {
           if (!state.rounds.has(key) && !state.pendingRounds.has(key)) {
-            const version = state.policy.hint(round.channelId, 'new PK round', at, discovery(state, 'pk-push', received));
+            const version = state.policy.hint(round.channelId, 'new PK round', at, discovery(state, 'pk-push', received, round.channelId));
             state.pendingRounds.set(key, { round, version, receivedAt: at, settlements: [] });
             if (state.pendingRounds.size > 16) state.pendingRounds.delete(state.pendingRounds.keys().next().value);
             void readRoster(state, round.channelId);
@@ -219,6 +245,7 @@ export async function observeDouyinDirect({
       logger.info?.('直播间 %s 已建立纯数据推送连接', room);
       checkAfterNetworkRecovery(Date.now());
     }
+    if (!connected) state.linkSignals?.clear();
     state.connected = connected;
   }
 
@@ -244,6 +271,7 @@ export async function observeDouyinDirect({
     state.socketGeneration = undefined;
     state.startRequested = false;
     state.lastStart = undefined;
+    state.linkSignals?.clear();
     return worker.call('stop', { room: state.id }).catch(() => {});
   }
 
@@ -377,7 +405,7 @@ export async function observeDouyinDirect({
       startListening(state, Date.now());
       for (const channel of (details.channelIds ?? []).slice(0, 3)) {
         if (channel !== state.observer.activeChannel()) {
-          hintRoster(state, channel, 'room details', discovery(state, 'room-details', discovered));
+          hintRoster(state, channel, 'room details', discovery(state, 'room-details', discovered, channel));
         }
       }
     } catch (error) {

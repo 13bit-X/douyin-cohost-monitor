@@ -320,3 +320,22 @@ export function decodeLinkMessage({ method, payload } = {}) {
     return null;
   }
 }
+
+// Describe a frame rejected by decodeLinkMessage for timing only.
+export function describeUnconfirmedLinkMessage({ method, payload }) {
+  if (method !== 'WebcastLinkMessage' && method !== 'LinkMessage') return null;
+  const buffer = asBuffer(payload);
+  if (!buffer?.length || buffer.length > MAX_FRAME_SIZE) return null;
+
+  try {
+    const fields = readFields(buffer);
+    const channelId = id(fields, 3);
+    const { sourceRoomId } = roomMeta(fields);
+    if (!channelId || !sourceRoomId) return null;
+    const kind = message(fields, 5) ? 'invite'
+      : [...roomRosterBranches.keys()].some(field => message(fields, field)) ? 'roster-hint' : 'unknown';
+    return { channelId, sourceRoomId, kind };
+  } catch {
+    return null;
+  }
+}

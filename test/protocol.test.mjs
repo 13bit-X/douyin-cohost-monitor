@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { decodeBattle, decodeFrame, decodeLinkMessage, decodeResponse } from '../src/protocol.mjs';
+import { decodeBattle, decodeFrame, decodeLinkMessage, decodeResponse, describeUnconfirmedLinkMessage } from '../src/protocol.mjs';
 
 function varint(input) {
   let value = BigInt(input);
@@ -144,6 +144,20 @@ test('does not produce a presence event from an invitation', () => {
     type: 'presence', channelId: channel, sourceRoomId: firstRoom, at: startedAt,
     active: false, participants: [],
   });
+});
+
+test('describes unconfirmed signal branches without exposing their contents', () => {
+  const signal = (...fields) => ({ method: 'LinkMessage', payload: payload(common, integer(3, channel), ...fields) });
+  const partial = rosterMessage(roomEntry(firstRoom, 11, rosterMember(11, '主播甲', '111')));
+  for (const [frame, kind] of [
+    [signal(bytes(5, integer(1, 123))), 'invite'],
+    [partial, 'roster-hint'],
+    [signal(bytes(19, integer(1, 123))), 'unknown'],
+  ]) {
+    assert.equal(decodeLinkMessage(frame), null);
+    assert.deepEqual(describeUnconfirmedLinkMessage(frame), { channelId: channel, sourceRoomId: firstRoom, kind });
+  }
+  assert.equal(describeUnconfirmedLinkMessage({ method: 'LinkMessage', payload: integer(3, channel) }), null);
 });
 
 test('decodes all nine broadcasters through the frame envelope and tolerates broken thumbnails', () => {

@@ -366,6 +366,36 @@ test('校时后名单缺少连麦开始时间时保留未知分类', async t => 
   assert.equal(opening.latency.ongoing, undefined);
 });
 
+test('开场诊断只关联同直播间同频道的早期信号，且沿用已有采集请求', async t => {
+  const state = await setup(t, { first: room(2, false), measureLatency: true });
+  const signal = (field, channel = channelId, source = liveRoomId) => ({
+    room: roomId,
+    method: 'WebcastLinkMessage',
+    payload: Buffer.concat([
+      bytes(1, integer(3, source)), integer(3, channel), bytes(field, integer(1, 123)),
+    ]).toString('base64'),
+  });
+  await state.advance(1000);
+  state.handlers.onPush(signal(13, '20002'));
+  state.handlers.onPush(signal(13, channelId, '10002'));
+  state.handlers.onPush(signal(5));
+  await state.advance(500);
+  state.handlers.onPush(signal(5));
+  state.handlers.onPush(signal(13));
+  assert.equal(state.calls.filter(({ action }) => action === 'roster').length, 0);
+  assert.equal(state.events.some(({ type }) => type === 'battle'), false);
+  await state.advance(500);
+  state.handlers.onPush(battle('30001'));
+  await setImmediate();
+
+  const { latency } = state.events.find(({ type }) => type === 'battle');
+  assert.deepEqual(latency.earlierLinkSignals.map(({ kind, mark }) => [kind, mark.at]), [
+    ['invite', started + 1000], ['roster-hint', started + 1500],
+  ]);
+  assert.ok(latency.earlierLinkSignals.every(({ mark }) => mark.mono < latency.discovered.mono));
+  assert.equal(state.calls.filter(({ action }) => action === 'roster').length, 1);
+});
+
 test('确认下播不建立推送连接，一分钟复查发现开播才建立，暂停即取消', async t => {
   const state = await setup(t, { first: room(4, false) });
   assert.deepEqual(state.calls.map(call => call.action), ['configure', 'profile', 'stop']);

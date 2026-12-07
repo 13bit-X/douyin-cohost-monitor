@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readAvatar } from './douyin-avatar.mjs';
 import { roomUrl } from './douyin-room.mjs';
 import { douyinId } from './douyin-snapshot.mjs';
+import { createNtfyTiming } from './ntfy-timing.mjs';
 
 const MAX_HISTORY_ROWS = 500;
 const MAX_CONCURRENT_NOTIFICATIONS = 3;
@@ -966,9 +967,12 @@ export function createMonitor({
       sessionId: notification.session_id, notificationId: notification.id,
       channelId: notification.channel_id, kind: notification.kind,
     } : null;
+    const requestTiming = timing && fetchImpl === fetch ? createNtfyTiming(serverUrl) : undefined;
     let resultMark;
     const result = (status, at, httpStatus = null) => {
-      if (timing) reportTiming({ ...timing, stage: 'ntfy-result', status, httpStatus }, resultMark);
+      if (timing) reportTiming({
+        ...timing, stage: 'ntfy-result', status, httpStatus, transport: requestTiming?.result(),
+      }, resultMark);
       return { status, at };
     };
     try {
@@ -977,7 +981,9 @@ export function createMonitor({
         redirect: 'error', signal: AbortSignal.timeout(5000),
       };
       if (timing) reportTiming({ ...timing, stage: 'ntfy-request' });
-      const response = await fetchImpl(serverUrl, request);
+      const response = await (requestTiming
+        ? requestTiming.run(() => fetchImpl(serverUrl, request))
+        : fetchImpl(serverUrl, request));
       if (timing) resultMark = { at: Date.now(), mono: performance.now() };
       if (response.body) void response.body.cancel().catch(() => {});
       if (response.ok) return result('sent', Date.now(), response.status);
