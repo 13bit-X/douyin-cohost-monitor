@@ -14,6 +14,10 @@ export const ROOM_HISTORY_RETENTION_DAYS = 30;
 const CLEAR_CURRENT_NOTIFICATION_ROSTERS = `UPDATE notification_rosters
   SET current_members = NULL, current_observed_at = NULL, current_roster_at = NULL
   WHERE current_members IS NOT NULL AND session_id IN (SELECT id FROM sessions WHERE ended_at IS NULL)`;
+const OPENING_TIMING_COLUMNS = `id AS notificationId, session_id AS sessionId,
+  (SELECT s.channel_id FROM sessions s WHERE s.id = notifications.session_id) AS channelId,
+  (SELECT s.first_seen_at FROM sessions s WHERE s.id = notifications.session_id) AS firstSeenAt,
+  (SELECT s.kind FROM sessions s WHERE s.id = notifications.session_id) AS kind`;
 
 const asId = (value) => value == null ? '' : String(value).trim();
 const asName = (value) => typeof value === 'string' ? value.trim() : '';
@@ -139,7 +143,7 @@ function mergeScores(previous, updates) {
   return previous;
 }
 
-function createSchema(db) {
+function createSchema(db, measureTiming) {
   const notifications = `CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY,
     session_id INTEGER NOT NULL REFERENCES sessions(id),
@@ -278,12 +282,15 @@ function createSchema(db) {
         ALTER TABLE notifications ADD COLUMN join_candidates TEXT;
         UPDATE notifications SET status = 'skipped' WHERE kind = 'join' AND status = 'pending';`);
     }
+    const interruptedOpenings = measureTiming ? db.prepare(`UPDATE notifications SET status = 'unknown'
+      WHERE status = 'sending' AND kind = 'opening' RETURNING ${OPENING_TIMING_COLUMNS}`).all() : [];
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS notifications_opening ON notifications(session_id) WHERE kind = 'opening';
       CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session_id);
       CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(status, available_at);
       UPDATE notifications SET status = 'unknown' WHERE status = 'sending';
       ${CLEAR_CURRENT_NOTIFICATION_ROSTERS};
       COMMIT;`);
+    return interruptedOpenings;
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -315,7 +322,9 @@ export function createMonitor({
     }
   }
 
-  createSchema(db);
+  for (const opening of createSchema(db, Boolean(onTiming))) {
+    reportTiming({ ...opening, stage: 'ntfy-result', status: 'unknown', httpStatus: null });
+  }
   // Upstream time orders calibrated observations across rooms. Use local time when either lacks it.
   const newerRosterObservation = `CASE
     WHEN current_roster_at IS NOT NULL AND :rosterAt IS NOT NULL AND current_roster_at != :rosterAt
@@ -417,9 +426,9 @@ export function createMonitor({
     skipEndedOpenings: db.prepare(`UPDATE notifications SET status = 'skipped'
       WHERE status = 'pending' AND kind = 'opening' AND EXISTS (
         SELECT 1 FROM sessions s WHERE s.id = notifications.session_id AND s.ended_at IS NOT NULL
-      )`),
+      )${onTiming ? ` RETURNING ${OPENING_TIMING_COLUMNS}` : ''}`),
     ready: db.prepare(`SELECT n.id, n.session_id, n.payload, n.join_candidates, n.kind AS notification_kind,
-      r.current_members, s.ended_at, s.kind, s.channel_id
+      r.current_members, s.ended_at, s.kind, s.channel_id, s.first_seen_at
       FROM notifications n JOIN sessions s ON s.id = n.session_id
       LEFT JOIN notification_rosters r ON r.session_id = s.id
       WHERE n.status = 'pending' AND n.available_at <= ?
@@ -738,7 +747,8 @@ export function createMonitor({
     if (onTiming) {
       event.openingTiming = {
         stage: 'opening-committed', sessionId: session.id, notificationId, channelId: event.channelId,
-        kind, roomId: event.roomId, eventType: event.type, status, ended: endedAt != null,
+        firstSeenAt: session.first_seen_at, kind, roomId: event.roomId, eventType: event.type,
+        status, ended: endedAt != null,
         startedAt: asTime(event.latency?.sessionStartedAt), ongoing: event.latency?.ongoing ?? null,
         latency: event.latency,
       };
@@ -970,7 +980,7 @@ export function createMonitor({
     if (token) headers.Authorization = `Bearer ${token}`;
     const timing = onTiming && notification.notification_kind === 'opening' ? {
       sessionId: notification.session_id, notificationId: notification.id,
-      channelId: notification.channel_id, kind: notification.kind,
+      channelId: notification.channel_id, firstSeenAt: notification.first_seen_at, kind: notification.kind,
     } : null;
     const requestTiming = timing && fetchImpl === fetch ? createNtfyTiming(serverUrl) : undefined;
     let resultMark;
@@ -1038,7 +1048,13 @@ export function createMonitor({
 
   function flush() {
     if (closed) return Promise.resolve();
-    queries.skipEndedOpenings.run();
+    if (onTiming) {
+      for (const opening of queries.skipEndedOpenings.all()) {
+        reportTiming({ ...opening, stage: 'opening-skipped', status: 'skipped' });
+      }
+    } else {
+      queries.skipEndedOpenings.run();
+    }
     const settings = getNotificationSettings();
     if (!settings.enabled || !monitoringEnabled) return Promise.resolve();
     let next;

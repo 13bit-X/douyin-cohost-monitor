@@ -131,12 +131,16 @@ export async function observeDouyinDirect({
     }
   }
 
-  function cancelEarlyRoster(state) {
-    if (state.earlyRosterTimer !== undefined) {
-      clearTimeout(state.earlyRosterTimer);
-      state.earlyRosterTimer = undefined;
+  function cancelEarlyRoster(state, channelId) {
+    const scheduled = state.scheduledEarlyRoster;
+    if (scheduled && (channelId === undefined || scheduled.channelId === channelId)) {
+      clearTimeout(scheduled.timer);
+      state.scheduledEarlyRoster = undefined;
     }
-    state.earlyRosterAttempt = undefined;
+    const attempt = state.earlyRosterAttempt;
+    if (attempt && (channelId === undefined || attempt.channelId === channelId)) {
+      state.earlyRosterAttempt = undefined;
+    }
   }
 
   async function readRoster(state, channelId) {
@@ -203,25 +207,25 @@ export async function observeDouyinDirect({
   }
 
   function scheduleEarlyRoster(state, channelId, at, received) {
-    if (state.earlyRosterTimer !== undefined || !canReadEarlyRoster(state, at)) return;
+    if (state.scheduledEarlyRoster || !canReadEarlyRoster(state, at)) return;
     const generation = state.socketGeneration;
     const revision = state.membershipRevision;
     const timer = setTimeout(() => {
-      if (state.earlyRosterTimer !== timer) return;
-      state.earlyRosterTimer = undefined;
+      if (state.scheduledEarlyRoster?.timer !== timer) return;
+      state.scheduledEarlyRoster = undefined;
       const now = Date.now();
       if (now - at > LINK_SIGNAL_MAX_AGE || state.socketGeneration !== generation ||
         state.membershipRevision !== revision || !canReadEarlyRoster(state, now)) return;
       void readEarlyRoster(state, channelId, now, received);
     }, EARLY_ROSTER_DELAY);
-    state.earlyRosterTimer = timer;
+    state.scheduledEarlyRoster = { channelId, timer };
   }
 
   async function readEarlyRoster(state, channelId, at, received) {
     const { liveRoomId, ownerId } = state.details;
     const generation = state.socketGeneration;
     const revision = state.membershipRevision;
-    const attempt = {};
+    const attempt = { channelId };
     state.earlyRosterAttempt = attempt;
     state.lastEarlyRosterAt = lastEarlyRosterAt = at;
     earlyRosterInFlight = true;
@@ -278,7 +282,10 @@ export async function observeDouyinDirect({
       const message = { method, payload: Buffer.from(payload, 'base64') };
       const ordinary = decodeLinkMessage(message);
       if (ordinary) {
-        if (!ordinary.active && ordinary.sourceRoomId === state.details.liveRoomId) state.linkSignals?.delete(ordinary.channelId);
+        if (!ordinary.active && ordinary.sourceRoomId === state.details.liveRoomId) {
+          state.linkSignals?.delete(ordinary.channelId);
+          cancelEarlyRoster(state, ordinary.channelId);
+        }
         if (state.observer.processLink(ordinary, at, discovery(state, 'link-push', received, ordinary.channelId))) {
           cancelEarlyRoster(state);
           state.membershipRevision++;

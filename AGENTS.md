@@ -16,7 +16,7 @@
 
 采集开场延迟基线时，在使用现有 Cookie 和 ntfy 配置的开发实例中设置 `DOUYIN_LATENCY_LOG=1`，将 `npm start` 的标准输出保存在数据目录。用 `node scripts/report-opening-latency.mjs <日志文件>` 汇总，支持传入同一版本的多份日志。预览模式不生成真实基线记录。详细口径见 `docs/anonymous-live-validation.md`。
 
-验证提前查询名单时，先构建候选版采集器，再以 `DOUYIN_EARLY_ROSTER_PROBE=1` 启动开发实例。报表可用 `--reference <基线日志>` 过滤到基线房间并比较首批有效样本。
+验证提前查询名单时，先构建匹配的采集器，再以 `DOUYIN_EARLY_ROSTER_PROBE=1` 启动开发实例。报表用 `--reference <基线日志>` 比较首批有效样本，接入变更后可用 `--since` 限定候选采样时段。
 
 `.github/workflows/docker-publish.yml` 在推送 `main` 或 `v主版本.次版本.修订号` Git 标签时用 `docker build` 构建 Linux AMD64 镜像，通过容器内 `/healthz` 检查后用 `docker push` 发布到 Docker Hub。`main` 发布 `latest`，Git 版本标签发布对应的数字版本。仓库变量和密钥见 `README.md`。
 

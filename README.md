@@ -31,6 +31,8 @@ HISTORY_PORT=8080
 # NTFY_URL=https://ntfy.sh/
 # NTFY_TOPIC=replace-with-your-random-topic
 # NTFY_TOKEN=tk_your_publish_token
+# DOUYIN_EARLY_ROSTER_PROBE=1
+# DOUYIN_LATENCY_LOG=1
 # DOUYIN_ROOMS=你的直播间标识或直播间链接
 # DOYIN_COOKIE='cookie_name=value; another_cookie=value'
 ```
@@ -112,7 +114,7 @@ DOYIN_COOKIE='cookie_name=value; another_cookie=value'
 
 ## 配置 ntfy 通知
 
-在监控首页点击「通知设置」，填写 ntfy 服务地址和已订阅的主题。可使用 ntfy.sh 或自建 ntfy 的发布地址。主题需要认证时，填写有发布权限的访问令牌。勾选「启用 ntfy 通知」并保存后立即生效。关闭通知期间仍记录连麦历史，已排队的通知会等到重新启用后按当前配置发送。
+在监控首页点击「通知设置」，填写 ntfy 服务地址和已订阅的主题。可使用 ntfy.sh 或自建 ntfy 的发布地址。主题需要认证时，填写有发布权限的访问令牌。勾选「启用 ntfy 通知」并保存后立即生效。关闭通知期间仍记录连麦历史。重新启用后按当前配置投递仍有效的待发通知，已结束的开场提醒标记为跳过。
 
 配置保存在数据目录的 `notification-settings.json`，重启后继续使用，优先于 `NTFY_URL`、`NTFY_TOPIC` 和 `NTFY_TOKEN`。旧配置仅设置主题时沿用 ntfy.sh。网页只显示令牌是否已配置。服务地址不变时留空会保留令牌，切换地址时可填写新令牌，也可勾选清除现有令牌。通过公网管理设置时，请使用带访问认证的 HTTPS 入口。
 

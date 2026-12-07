@@ -134,7 +134,8 @@ test('开场计时关联名单确认和 ntfy 限流重试，独立于 PK 开始�
     ['ntfy-result', 'sent', 200],
   ]);
   assert.ok(records.every(record => record.channelId === '2001' && record.kind === 'PK' &&
-    record.sessionId === committed.sessionId && record.notificationId === committed.notificationId));
+    record.sessionId === committed.sessionId && record.notificationId === committed.notificationId &&
+    record.firstSeenAt === ORIGIN));
   assert.ok(records.every((record, index) => index === 0 || record.mark.mono >= records[index - 1].mark.mono));
 
   monitor.ingest(event('battle', { at: now, channelId: '2002', battleId: '3002', startedAt: now - 500 }));
@@ -147,6 +148,8 @@ test('重启后跳过已结束的待发开场，保留历史及仍在进行的�
   t.mock.method(Date, 'now', () => now);
   const dir = await mkdtemp(join(tmpdir(), 'douyin-ended-opening-'));
   const requests = [];
+  const records = [];
+  let run = 1;
   const open = () => createMonitor({
     databasePath: join(dir, 'monitor.sqlite'),
     rooms: ['1001', '1002', '1003'],
@@ -156,6 +159,7 @@ test('重启后跳过已结束的待发开场，保留历史及仍在进行的�
       return new Response(null, requests.length <= 2
         ? { status: 429, headers: { 'Retry-After': '21600' } } : { status: 200 });
     },
+    onTiming: record => records.push({ ...record, run }),
     logger: {},
   });
   let monitor = open();
@@ -175,6 +179,7 @@ test('重启后跳过已结束的待发开场，保留历史及仍在进行的�
   monitor.ingest(event('presence', { active: true, roomId: '1003', channelId: '2003', at: now }));
   monitor.ingest(event('presence', { active: false, roomId: '1003', channelId: '2003', at: now + 1 }));
   await monitor.close();
+  run++;
   monitor = open();
   await monitor.flush();
 
@@ -184,12 +189,59 @@ test('重启后跳过已结束的待发开场，保留历史及仍在进行的�
   assert.equal(session('2003').notificationStatus, 'skipped');
   assert.equal(session('2002').notificationStatus, 'pending');
   assert.equal(requests.length, 2);
+  const skipped = records.filter(record => record.stage === 'opening-skipped');
+  const identity = ({ notificationId, sessionId, channelId, firstSeenAt }) =>
+    `${notificationId}/${sessionId}/${channelId}/${firstSeenAt}`;
+  assert.deepEqual(skipped.map(record => record.channelId).sort(), ['2001', '2003']);
+  assert.ok(skipped.every(record => record.status === 'skipped' && record.run === 2 &&
+    records.some(opening => opening.stage === 'opening-committed' && opening.run === 1 &&
+      identity(opening) === identity(record))));
 
   now = ORIGIN + 21_600_000;
   await monitor.flush();
   assert.deepEqual(requests, ['https://live.douyin.com/1001', 'https://live.douyin.com/1002', 'https://live.douyin.com/1002']);
   assert.equal(session('2002').notificationStatus, 'sent');
   assert.equal(monitor.listSessions().length, 3);
+  const lastResult = records.at(-1);
+  assert.equal(lastResult.stage, 'ntfy-result');
+  assert.equal(lastResult.status, 'sent');
+  assert.equal(lastResult.run, 2);
+  assert.equal(identity(lastResult), identity(records.find(record =>
+    record.channelId === '2002' && record.stage === 'opening-committed')));
+});
+
+test('重启时记录发送中断的开场通知为未知且不会重发', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-interrupted-opening-'));
+  const databasePath = join(dir, 'monitor.sqlite');
+  const records = [];
+  const open = () => setup(t, { databasePath, rooms: ['1001'], onTiming: record => records.push(record) });
+  let state = open();
+  t.after(async () => {
+    await state.monitor.close();
+    for (const name of await readdir(dir)) await unlink(join(dir, name));
+    await rmdir(dir);
+  });
+  state.monitor.ingest(event('profile', { anchorId: '301' }));
+  state.monitor.ingest(event('presence', { active: true }));
+  await state.monitor.close();
+
+  const interrupted = new DatabaseSync(databasePath);
+  try {
+    interrupted.exec("UPDATE notifications SET status = 'sending'");
+  } finally {
+    interrupted.close();
+  }
+  state = open();
+  const [commit, recovery] = records;
+  assert.equal(recovery.stage, 'ntfy-result');
+  assert.equal(recovery.status, 'unknown');
+  assert.equal(recovery.httpStatus, null);
+  for (const key of ['sessionId', 'notificationId', 'channelId', 'kind', 'firstSeenAt']) {
+    assert.equal(recovery[key], commit[key]);
+  }
+  await state.monitor.flush();
+  assert.equal(state.monitor.listSessions()[0].notificationStatus, 'unknown');
+  assert.equal(state.messages.length, 0);
 });
 
 test('九人连麦保存全部主播头像且在首条通知列出八位对方主播', async (t) => {

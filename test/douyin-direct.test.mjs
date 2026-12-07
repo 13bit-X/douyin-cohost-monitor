@@ -423,6 +423,8 @@ test('只从同房间名单提示提前查名单，核实本轮 PK 后才发布�
   state.setRoster(rosterWithBattle());
   state.handlers.onPush(linkSignal(13));
   state.handlers.onPush(linkSignal(13));
+  state.handlers.onPush(linkSignal(66, '20002'));
+  state.handlers.onPush(linkSignal(66, channelId, '10002'));
   await state.advance(999);
   assert.equal(probes().length, 0);
   assert.ok(!state.events.some(({ type }) => type === 'battle'));
@@ -507,6 +509,39 @@ test('断线和原有 PK 推送会取消等待中的提前名单查询', async t
   assert.equal(sentProbes(), 0);
   assert.equal(state.calls.filter(({ action }) => action === 'roster').length, 1);
   assert.equal(state.events.find(({ type }) => type === 'battle').battleId, '30001');
+});
+
+test('未确认的频道收到结束推送后取消等待中的提前名单查询', async t => {
+  const state = await setup(t, { first: room(2, false), earlyRosterProbe: true });
+  await state.advance(1000);
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  state.setRoster(rosterWithBattle());
+  state.handlers.onPush(linkSignal(13));
+  await state.advance(500);
+  state.handlers.onPush(linkSignal(66));
+  await state.advance(500);
+
+  assert.ok(!state.calls.some(({ action }) => action === 'roster_probe'));
+  assert.ok(!state.events.some(({ active, type }) => active || type === 'battle'));
+});
+
+test('未确认的频道收到结束推送后忽略在途的提前名单响应', async t => {
+  const timings = [];
+  const state = await setup(t, { first: room(2, false), earlyRosterProbe: true, measureLatency: true,
+    onTiming: record => timings.push(record) });
+  await state.advance(1000);
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  const request = Promise.withResolvers();
+  state.setRoster(request.promise);
+  state.handlers.onPush(linkSignal(13));
+  await state.advance(1000);
+  assert.equal(state.calls.filter(({ action }) => action === 'roster_probe').length, 1);
+  state.handlers.onPush(linkSignal(66));
+  request.resolve(rosterWithBattle());
+  await setImmediate();
+
+  assert.equal(timings.at(-1).status, 'superseded');
+  assert.ok(!state.events.some(({ active, type }) => active || type === 'battle'));
 });
 
 test('确认下播不建立推送连接，一分钟复查发现开播才建立，暂停即取消', async t => {
