@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -73,6 +74,74 @@ func TestSnapshotAcceptsAliasAndPreservesRawIDs(t *testing.T) {
 		if err != nil || !bytes.Contains(encoded, []byte(`"id":9007199254740993`)) {
 			t.Fatalf("大整数直播间标识变更: %s (%v)", encoded, err)
 		}
+	}
+}
+
+func TestRetryAfterMillis(t *testing.T) {
+	now := time.Date(2026, 12, 7, 8, 0, 0, 500000, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  int64
+	}{
+		{"delta seconds", " 60 ", 60000},
+		{"zero", "0", 0},
+		{"future date", now.Add(2 * time.Second).Format(http.TimeFormat), 2000},
+		{"past date", now.Add(-2 * time.Second).Format(http.TimeFormat), 0},
+		{"overflow", "999999999999999999999", (1<<63 - 1) / int64(time.Millisecond)},
+		{"missing", "", -1},
+		{"negative", "-5", -1},
+		{"invalid", "5.5", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := retryAfterMillis(tc.value, now)
+			if tc.want < 0 && got != nil {
+				t.Fatalf("retryAfterMillis(%q) = %d, want nil", tc.value, *got)
+			}
+			if tc.want >= 0 && (got == nil || *got != tc.want) {
+				t.Fatalf("retryAfterMillis(%q) incorrect, want %d", tc.value, tc.want)
+			}
+		})
+	}
+}
+
+type statusTransport struct {
+	*douyin.HTTPClient
+	status int
+}
+
+func (s statusTransport) Get(context.Context, string, douyin.Headers, string) (*douyin.Response, error) {
+	return &douyin.Response{
+		StatusCode: s.status,
+		Header:     map[string][]string{"Retry-After": {"0"}},
+		Body:       []byte("synthetic response"),
+	}, nil
+}
+
+func TestWorkerReportsRetryAfterOnlyOnRateLimit(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			client, err := douyin.NewClient("fixture=value", douyin.Options{Transport: statusTransport{status: status}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &room{ctx: t.Context(), client: client, operation: make(chan struct{}, 1), refreshAfter: time.Now().Add(time.Minute)}
+			current := &session{rooms: map[string]*room{"10001": r}}
+			var output bytes.Buffer
+			w := worker{output: json.NewEncoder(&output), current: current, requests: make(chan struct{}, 1)}
+			w.query(current, r, command{ID: 1, Action: "profile", Room: "10001"})
+			var got event
+			if err := json.Unmarshal(output.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.HTTPStatus != status || got.Failure != "http_status" {
+				t.Fatalf("unexpected result: %s", output.String())
+			}
+			if status == http.StatusTooManyRequests && (got.RetryAfterMS == nil || *got.RetryAfterMS != 0) ||
+				status != http.StatusTooManyRequests && got.RetryAfterMS != nil {
+				t.Fatalf("unexpected retryAfterMs: %s", output.String())
+			}
+		})
 	}
 }
 

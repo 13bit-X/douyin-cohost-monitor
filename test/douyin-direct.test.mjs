@@ -35,7 +35,7 @@ function battle(id, finish = false, scoreId = '202', score = 83) {
     payload: Buffer.concat(fields).toString('base64') };
 }
 
-async function setup(t, { first = room(2), members = [['201', '10002']], cookies = cookie, roomEntry = null,
+async function setup(t, { ids = [roomId], first = room(2), members = [['201', '10002']], cookies = cookie, roomEntry = null,
   onStart, logger = {} } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: started });
   const events = [];
@@ -47,7 +47,7 @@ async function setup(t, { first = room(2), members = [['201', '10002']], cookies
   let enabled = true;
   let entry = roomEntry;
   const collector = await observeDouyinDirect({
-    roomIds: [roomId], isEnabled: () => enabled, ingest: event => events.push(event), logger, cookies,
+    roomIds: ids, isEnabled: () => enabled, ingest: event => events.push(event), logger, cookies,
     getRoomEntry: () => entry, onEntryState: (id, state) => entryStates.push({ id, state }),
     startWorker: async input => {
       handlers = input;
@@ -98,6 +98,208 @@ test('仅保留历史但身份未核实的旧监控不启动采集', async t => 
   assert.deepEqual(state.calls.map(call => call.action), ['configure']);
 });
 
+test('唤醒后连接失败提示网络异常，后续有效响应清除提示', async t => {
+  const warnings = [];
+  const state = await setup(t, { first: room(4), logger: { warn: (...args) => warnings.push(args) } });
+  const failure = Object.assign(new Error('模拟唤醒时连接异常'), { code: 'transport' });
+  const pending = Promise.withResolvers();
+  state.setProfile(pending.promise);
+  t.mock.timers.tick(11 * 60 * 60_000);
+  const wakeChecks = state.collector.refresh();
+  t.mock.timers.tick(3000);
+  pending.reject(failure);
+  await Promise.all(wakeChecks);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'network_error' });
+  assert.match(warnings[0][2], /原因=transport 耗时=\d+ms$/);
+
+  for (const [index, delay] of [10_000, 30_000, 60_000, 120_000, 120_000].entries()) {
+    await state.advance(delay - 1);
+    assert.equal(state.calls.filter(call => call.action === 'profile').length, index + 2);
+    await state.advance(1);
+    assert.equal(state.calls.filter(call => call.action === 'profile').length, index + 3);
+  }
+
+  state.setProfile(room(4));
+  await state.advance(120_000);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: null });
+  state.setProfile(pending.promise);
+  await state.advance(60_000);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'network_error' });
+  state.setProfile(room(4));
+  await state.advance(10_000);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: null });
+});
+
+test('未能定位到网络的失败提示暂时无法读取', async t => {
+  const state = await setup(t, { first: room(4) });
+  state.setProfile({ status_code: 1 });
+  await state.advance(60_000);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'unavailable' });
+  state.setProfile(Promise.reject(Object.assign(new Error('模拟采集超时'), { code: 'worker_timeout' })));
+  await state.advance(10_000);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'unavailable' });
+});
+
+test('连麦名单重新可读后提前复查房间详情，避免继续等待退避', async t => {
+  const state = await setup(t);
+  const failure = Promise.withResolvers();
+  state.setProfile(failure.promise);
+  state.setRoster(failure.promise);
+  t.mock.timers.tick(45_000);
+  const duringOutage = state.collector.refresh();
+  failure.reject(Object.assign(new Error('模拟断网'), { code: 'dns' }));
+  await Promise.all(duringOutage);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'network_error' });
+  const count = state.calls.filter(call => call.action === 'profile').length;
+  state.setProfile(room(2));
+  state.setRoster(roster(['201', '10002']));
+  await state.advance(4000);
+  await state.advance(1);
+  assert.equal(state.calls.filter(call => call.action === 'profile').length, count + 1);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: null });
+});
+
+test('推送重连可提前复查一次，详情持续失败时继续退避', async t => {
+  const state = await setup(t, { first: room(2, false) });
+  state.setProfile(Promise.reject(Object.assign(new Error('模拟连接失败'), { code: 'transport' })));
+  await state.advance(8000);
+  const count = state.calls.filter(call => call.action === 'profile').length;
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  await state.advance(1);
+  assert.equal(state.calls.filter(call => call.action === 'profile').length, count + 1);
+  state.handlers.onSocket({ room: roomId, connected: false, generation: 1 });
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  await state.advance(29_999);
+  assert.equal(state.calls.filter(call => call.action === 'profile').length, count + 1);
+  state.setProfile(room(2, false));
+  await state.advance(1);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: null });
+});
+
+test('抖音限流期间暂停其他房间的详情查询并遵守重试时间', async t => {
+  const ids = [roomId, '123457', '123458'];
+  const state = await setup(t, { ids, first: room(4) });
+  const profileCount = () => state.calls.filter(call => call.action === 'profile').length;
+  await state.advance(1000);
+  const limited = Object.assign(new Error('模拟限流'), { httpStatus: 429, retryAfterMs: 150_000 });
+  state.setProfile(Promise.reject(limited));
+  await state.advance(59_000);
+  const beforeRetry = profileCount();
+  assert.equal(beforeRetry, 5);
+  state.setProfile(room(4));
+  await state.advance(1000);
+  assert.equal(profileCount(), beforeRetry);
+  await state.advance(148_999);
+  assert.equal(profileCount(), beforeRetry);
+  await state.advance(1);
+  assert.equal(profileCount(), beforeRetry + 2);
+  assert.equal(state.calls.filter(call => call.action === 'profile').at(-2).args.room, ids[2]);
+});
+
+test('唤醒后分批查询到期房间，限制请求并发并优先检查等待最久的房间', async t => {
+  const ids = ['123456', '123457', '123458', '123459', '123460', '123461'];
+  const state = await setup(t, { ids, first: room(4) });
+  const profiles = () => state.calls.filter(call => call.action === 'profile').map(call => call.args.room);
+  assert.deepEqual(profiles(), ids.slice(0, 2));
+  await state.advance(1000);
+  assert.deepEqual(profiles(), ids.slice(0, 4));
+  await state.advance(1000);
+  assert.deepEqual(profiles(), ids);
+
+  const pending = Promise.withResolvers();
+  state.setProfile(pending.promise);
+  const wakeChecks = [];
+  for (const elapsed of [11 * 60 * 60_000, 1000, 1000]) {
+    t.mock.timers.tick(elapsed);
+    wakeChecks.push(...state.collector.refresh());
+  }
+  assert.deepEqual(profiles().slice(ids.length), ids.slice(0, 4));
+  pending.resolve(room(4));
+  await Promise.all(wakeChecks);
+  await state.advance(1000);
+  assert.deepEqual(profiles().slice(ids.length), ids);
+});
+
+test('同一房间的详情和名单失败分别记录，短期重复失败合并', async t => {
+  const warnings = [];
+  const state = await setup(t, { logger: { warn: (...args) => warnings.push(args[2]) } });
+  state.setProfile(Promise.reject(Object.assign(new Error('模拟连接异常'), { code: 'dns' })));
+  state.setRoster(Promise.reject(Object.assign(new Error('模拟名单失败'), { code: 'http_status', httpStatus: 503 })));
+  await state.advance(45_000);
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings.some(message => /房间详情.*原因=dns 耗时=\d+ms$/.test(message)));
+  assert.ok(warnings.some(message => /连麦名单.*原因=http_status 耗时=\d+ms HTTP=503$/.test(message)));
+  await state.advance(10_000);
+  assert.equal(warnings.length, 2);
+});
+
+test('名单限流同时暂停详情，推送重连安排复查但等候冷却结束', async t => {
+  const state = await setup(t);
+  const counts = () => ['profile', 'roster'].map(action => state.calls.filter(call => call.action === action).length);
+  const offline = Object.assign(new Error('模拟断网'), { code: 'dns' });
+  const limited = Object.assign(new Error('模拟限流'), { code: 'http_status', httpStatus: 429, retryAfterMs: 5000 });
+  state.setProfile(Promise.reject(offline));
+  state.setRoster(Promise.reject(offline));
+  await state.advance(45_000);
+  assert.equal(state.entryStates.at(-1).state, 'network_error');
+  state.setRoster(Promise.reject(limited));
+  await state.advance(4000);
+  const before = counts();
+
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  state.handlers.onPush(battle('30001'));
+  state.setRoster(roster(['201', '10002']));
+  state.setProfile(room(2));
+  await state.advance(4999);
+  assert.deepEqual(counts(), before);
+  await state.advance(1);
+  assert.deepEqual(counts(), before.map(count => count + 1));
+  assert.equal(state.entryStates.at(-1).state, null);
+});
+
+test('详情限流同时暂停名单，缺少 Retry-After 时冷却两分钟', async t => {
+  const state = await setup(t);
+  const counts = () => ['profile', 'roster'].map(action => state.calls.filter(call => call.action === action).length);
+  state.setProfile(Promise.reject(Object.assign(new Error('模拟限流'), { code: 'http_status', httpStatus: 429 })));
+  await state.advance(45_000);
+  const before = counts();
+  state.handlers.onPush(battle('30001'));
+  state.setProfile(room(2));
+  await state.advance(119_999);
+  assert.deepEqual(counts(), before);
+  await state.advance(1);
+  assert.deepEqual(counts(), before.map(count => count + 1));
+});
+
+test('并发已满时合并实时下播信号，释放后提前复查一次', async t => {
+  const ids = ['123456', '123457', '123458', '123459', '123460'];
+  const state = await setup(t, { ids });
+  await state.advance(1000);
+  await state.advance(9000);
+  const target = ids.at(-1);
+  const generation = state.calls.find(call => call.action === 'start' && call.args.room === target).args.generation;
+  const profiles = () => state.calls.filter(call => call.action === 'profile').map(call => call.args.room);
+  const pending = Promise.withResolvers();
+  state.setProfile(pending.promise);
+  t.mock.timers.tick(35_000);
+  const first = state.collector.refresh();
+  t.mock.timers.tick(1000);
+  const second = state.collector.refresh();
+  assert.deepEqual(profiles().slice(ids.length), ids.slice(0, 4));
+
+  for (const method of ['WebcastControlMessage', 'WebcastControlMessage']) {
+    state.handlers.onPush({ room: target, generation, method, payload: '' });
+  }
+  assert.equal(profiles().length, ids.length + 4);
+  pending.resolve(room(2));
+  await Promise.all([...first, ...second]);
+  state.setProfile(room(2));
+  await state.advance(1000);
+  assert.deepEqual(profiles().slice(ids.length), ids);
+  await state.advance(9000);
+  assert.deepEqual(profiles().slice(ids.length), ids);
+});
+
 test('纯数据采集在同一频道的新一轮 PK 使用重新核实的主播名单', async t => {
   const state = await setup(t);
   assert.deepEqual(state.calls.map(call => call.action), ['configure', 'profile', 'start', 'roster']);
@@ -119,10 +321,10 @@ test('纯数据采集在同一频道的新一轮 PK 使用重新核实的主播�
   assert.equal(state.calls.filter(call => call.action === 'roster').length, 3);
 });
 
-test('确认下播不建立推送连接，五分钟复查后开播才建立，暂停即取消', async t => {
+test('确认下播不建立推送连接，一分钟复查发现开播才建立，暂停即取消', async t => {
   const state = await setup(t, { first: room(4, false) });
   assert.deepEqual(state.calls.map(call => call.action), ['configure', 'profile', 'stop']);
-  await state.advance(299_999);
+  await state.advance(59_999);
   assert.equal(state.calls.filter(call => call.action === 'profile').length, 1);
   state.setProfile(room(2, false));
   await state.advance(1);
@@ -209,10 +411,14 @@ test('入口返回其他房主时拒绝其资料和连麦，换成同一 UID 的
   assert.deepEqual(state.calls.map(call => call.action), ['configure', 'profile', 'stop']);
   assert.equal(state.calls[1].args.entryId, 'previous');
 
+  state.setProfile(Promise.reject(Object.assign(new Error('模拟旧入口网络失败'), { code: 'transport' })));
+  await state.advance(60_000);
+  assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'mismatch' });
+
   const noOwner = room(4, false);
   delete noOwner.data.data[0].owner_user_id_str;
   state.setProfile(noOwner);
-  await state.advance(8000);
+  await state.advance(10_000);
   assert.deepEqual(state.events, []);
   assert.deepEqual(state.entryStates.at(-1), { id: roomId, state: 'mismatch' });
 

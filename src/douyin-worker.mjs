@@ -11,6 +11,10 @@ const SHUTDOWN_TIMEOUT_MS = 1500;
 const MAX_LINE_BYTES = 12 * 1024 * 1024;
 const MAX_PENDING = 256;
 const CREDENTIAL_ENV_KEYS = new Set(['DOUYIN_COOKIE', 'DOUYIN_COOKIES', 'DY_COOKIES', 'NTFY_TOKEN', 'AUDIT_ROOM_COOKIE']);
+const WORKER_FAILURES = new Set([
+  'request_queue', 'request_timeout', 'request_canceled', 'dns', 'tls', 'connect', 'proxy_http', 'transport',
+  'http_status', 'response_too_large', 'invalid_json',
+]);
 
 export async function startDouyinWorker({ workerPath, workerArgs = [], onPush, onSocket, onFatal, signal, logger = console } = {}) {
   signal?.throwIfAborted();
@@ -71,7 +75,15 @@ export async function startDouyinWorker({ workerPath, workerArgs = [], onPush, o
       pending.delete(message.id);
       clearTimeout(request.timer);
       if (message.error) {
-        request.reject(new Error('纯数据采集请求失败'));
+        const error = new Error('纯数据采集请求失败');
+        error.code = WORKER_FAILURES.has(message.failure) ? message.failure : 'worker_error';
+        if (Number.isInteger(message.httpStatus) && message.httpStatus >= 100 && message.httpStatus <= 599) {
+          error.httpStatus = message.httpStatus;
+        }
+        if (error.httpStatus === 429 && Number.isSafeInteger(message.retryAfterMs) && message.retryAfterMs >= 0) {
+          error.retryAfterMs = message.retryAfterMs;
+        }
+        request.reject(error);
       } else {
         const { data, date, age } = message;
         request.resolve(request.withMetadata ? { data, date, age } : data);
@@ -131,7 +143,9 @@ export async function startDouyinWorker({ workerPath, workerArgs = [], onPush, o
     return new Promise((resolveRequest, reject) => {
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(new Error('纯数据采集请求超时'));
+        const error = new Error('纯数据采集请求超时');
+        error.code = 'worker_timeout';
+        reject(error);
       }, REQUEST_TIMEOUT_MS);
       pending.set(id, { resolve: resolveRequest, reject, timer, withMetadata });
       child.stdin.write(packet, error => {

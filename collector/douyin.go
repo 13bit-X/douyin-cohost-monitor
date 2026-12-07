@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -84,8 +85,11 @@ func (r *room) snapshot(ctx context.Context, cmd command) (*douyin.Response, err
 			r.client.Cookie.Set(c.Name, c.Value)
 		}
 	}
-	if err := validJSONResponse(response); err != nil {
-		return nil, err
+	if response.StatusCode != http.StatusOK || len(response.Body) > maxPacketSize || !json.Valid(response.Body) {
+		return response, errors.New("直播数据响应不可用")
+	}
+	if err := douyin.CheckRisk(response); err != nil {
+		return response, err
 	}
 	return response, nil
 }

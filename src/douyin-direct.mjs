@@ -5,10 +5,15 @@ import { readHostRoster, readRoomDetails } from './douyin-snapshot.mjs';
 import { startDouyinWorker } from './douyin-worker.mjs';
 import { decodeBattle, decodeLinkMessage } from './protocol.mjs';
 
-const OFFLINE_INTERVAL = 5 * 60_000;
+const OFFLINE_INTERVAL = 60_000;
 const IDLE_INTERVAL = 8000;
 const ACTIVE_INTERVAL = 45_000;
+const PROFILE_RETRY_DELAYS = [10_000, 30_000, 60_000, 120_000];
+const HTTP_RATE_LIMIT_DELAY = 120_000;
+const MAX_PROFILE_CONCURRENCY = 4;
+const MAX_PROFILE_STARTS_PER_SECOND = 2;
 const ROUND_TIMEOUT = 14_000;
+const NETWORK_FAILURES = new Set(['dns', 'connect', 'tls', 'proxy_http', 'transport', 'request_timeout']);
 
 export async function observeDouyinDirect({
   roomIds, isEnabled = () => true, ingest, clock, cookies = [], workerPath,
@@ -17,6 +22,7 @@ export async function observeDouyinDirect({
 }) {
   signal?.throwIfAborted();
   const rooms = new Map();
+  const networkRetryRooms = new Set();
   const roomIdByLiveId = new Map();
   const verifications = new Map();
   let currentCookies = cookies;
@@ -24,6 +30,10 @@ export async function observeDouyinDirect({
   let replacing = false;
   let timer;
   let nextSocketGeneration = 0;
+  let profilesInFlight = 0;
+  let profileWindowStarted = 0;
+  let profilesStartedInWindow = 0;
+  let queriesBlockedUntil = 0;
 
   const entryFor = id => getRoomEntry(id)?.entryId ?? id;
 
@@ -34,14 +44,39 @@ export async function observeDouyinDirect({
 
   function setEntryState(state, value) {
     state.entryState = value;
+    if (value === 'network_error') networkRetryRooms.add(state);
+    else networkRetryRooms.delete(state);
     onEntryState(state.id, value);
   }
 
-  function report(state, stage) {
+  function checkAfterNetworkRecovery(now) {
+    for (const state of networkRetryRooms) {
+      if (!watching(state) || state.probing || state.recoveryRetryUsed || state.retryProfileAt <= now) continue;
+      state.recoveryRetryUsed = true;
+      state.retryProfileAt = now;
+    }
+  }
+
+  function report(state, stage, key = 'lastWarning') {
     const now = Date.now();
-    if (!watching(state) || now - (state.lastWarning ?? 0) < 30_000) return;
-    state.lastWarning = now;
+    if (!watching(state) || now - (state[key] ?? -Infinity) < 30_000) return;
+    state[key] = now;
     logger.warn?.('直播间 %s %s', state.id, stage);
+  }
+
+  function reportQuery(state, operation, started, reason, httpStatus, businessStatus) {
+    const elapsed = Math.round(performance.now() - started);
+    const [label, key] = operation === 'profile' ? ['房间详情', 'lastProfileWarning'] : ['连麦名单', 'lastRosterWarning'];
+    report(state, `纯数据${label}查询失败，原因=${reason} 耗时=${elapsed}ms` +
+      (httpStatus ? ` HTTP=${httpStatus}` : '') +
+      (Number.isSafeInteger(businessStatus) ? ` 业务状态=${businessStatus}` : ''), key);
+  }
+
+  function applyRateLimit(error, now) {
+    if (error?.httpStatus !== 429) return;
+    const delay = error.retryAfterMs ?? HTTP_RATE_LIMIT_DELAY;
+    queriesBlockedUntil = Math.max(queriesBlockedUntil, now + delay);
+    return delay;
   }
 
   function applyClock(result, startedAt) {
@@ -58,11 +93,13 @@ export async function observeDouyinDirect({
   async function readRoster(state, channelId) {
     if (!watching(state) || !state.details?.ownerId || state.details.offline) return;
     const at = Date.now();
+    if (at < queriesBlockedUntil) return;
     const ticket = state.policy.take(channelId, at, state.observer.activeChannel() === channelId);
     if (!ticket) return;
     const { liveRoomId, ownerId } = state.details;
     const revision = state.membershipRevision;
     let snapshot;
+    const started = performance.now();
     try {
       const result = await worker.call('roster', {
         room: state.id, entryId: state.entryId, liveId: liveRoomId, channelId, anchorId: ownerId,
@@ -73,8 +110,12 @@ export async function observeDouyinDirect({
       applyClock(result, at);
       if (state.membershipRevision !== revision) return;
       snapshot = readHostRoster(result.data, state.details, { channelId, liveRoomId }, clock?.now() ?? Date.now());
-      if (!snapshot) return;
+      if (!snapshot) {
+        reportQuery(state, 'roster', started, 'invalid_roster', undefined, result.data?.status_code);
+        return;
+      }
       const sampledAt = Date.now();
+      checkAfterNetworkRecovery(sampledAt);
       const settlements = [];
       if (snapshot.active) {
         for (const { round, version, receivedAt, settlements: pendingSettlements } of state.pendingRounds.values()) {
@@ -87,8 +128,9 @@ export async function observeDouyinDirect({
       }
       if (state.observer.presence(snapshot, sampledAt)) state.membershipRevision++;
       for (const { round, at } of settlements) state.observer.processRound(round, at);
-    } catch {
-      report(state, '连麦名单查询失败，稍后重试');
+    } catch (error) {
+      if (watching(state)) applyRateLimit(error, Date.now());
+      reportQuery(state, 'roster', started, error?.code ?? 'roster_error', error?.httpStatus);
     } finally {
       state.policy.finish(ticket, Boolean(snapshot), Date.now());
     }
@@ -117,7 +159,7 @@ export async function observeDouyinDirect({
         state.lastMembershipHint = at;
         const channel = state.observer.activeChannel();
         if (channel) hintRoster(state, channel, 'membership update');
-        else void readProfile(state);
+        else requestProfile(state, at);
       }
       const round = decodeBattle(message);
       if (round && (!round.sourceRoomId || round.sourceRoomId === state.details?.liveRoomId)) {
@@ -140,7 +182,7 @@ export async function observeDouyinDirect({
           }
         }
       }
-      if (method === 'WebcastControlMessage') void readProfile(state);
+      if (method === 'WebcastControlMessage') requestProfile(state, at);
     } catch {
       report(state, '读取实时推送失败');
     }
@@ -150,7 +192,10 @@ export async function observeDouyinDirect({
     const state = rooms.get(room);
     if (!state || !watching(state) || !state.socketGeneration || state.socketGeneration !== generation ||
       state.details?.broadcasting !== true) return;
-    if (connected && !state.connected) logger.info?.('直播间 %s 已建立纯数据推送连接', room);
+    if (connected && !state.connected) {
+      logger.info?.('直播间 %s 已建立纯数据推送连接', room);
+      checkAfterNetworkRecovery(Date.now());
+    }
     state.connected = connected;
   }
 
@@ -184,22 +229,71 @@ export async function observeDouyinDirect({
       isEnabled: () => watching(state) });
   }
 
+  function takeProfileSlot(now) {
+    if (now < queriesBlockedUntil || profilesInFlight >= MAX_PROFILE_CONCURRENCY) return false;
+    if (now < profileWindowStarted || now - profileWindowStarted >= 1000) {
+      profileWindowStarted = now;
+      profilesStartedInWindow = 0;
+    }
+    if (profilesStartedInWindow >= MAX_PROFILE_STARTS_PER_SECOND) return false;
+    profilesStartedInWindow++;
+    profilesInFlight++;
+    return true;
+  }
+
+  function profileFailed(state, error) {
+    const now = Date.now();
+    const delay = applyRateLimit(error, now);
+    if (delay !== undefined) {
+      state.retryProfileAt = now + Math.max(delay, PROFILE_RETRY_DELAYS[0]);
+    } else {
+      const step = state.profileRetryStep ?? 0;
+      state.retryProfileAt = now + PROFILE_RETRY_DELAYS[step];
+      state.profileRetryStep = Math.min(step + 1, PROFILE_RETRY_DELAYS.length - 1);
+    }
+    if (state.entryState !== 'mismatch') {
+      const networkFailure = error?.httpStatus !== 429 && NETWORK_FAILURES.has(error?.code);
+      setEntryState(state, networkFailure ? 'network_error' : 'unavailable');
+    }
+  }
+
+  function profileDueAt(state) {
+    if (state.retryProfileAt !== undefined) return state.retryProfileAt;
+    if (state.pendingProfileAt !== undefined) {
+      return Math.max(state.pendingProfileAt, (state.lastProfile ?? -Infinity) + IDLE_INTERVAL);
+    }
+    const interval = state.details?.offline || state.entryState === 'mismatch' ? OFFLINE_INTERVAL
+      : state.observer.activeChannel() ? ACTIVE_INTERVAL : IDLE_INTERVAL;
+    return state.lastProfile === undefined ? 0 : state.lastProfile + interval;
+  }
+
+  function requestProfile(state, now) {
+    state.pendingProfileAt ??= now;
+    void readProfile(state);
+  }
+
   async function readProfile(state) {
     const now = Date.now();
-    if (!watching(state) || state.probing || now - (state.lastProfile ?? 0) < IDLE_INTERVAL) return;
+    if (!watching(state) || state.probing || now < profileDueAt(state) || !takeProfileSlot(now)) return;
+    state.pendingProfileAt = undefined;
     const revision = state.membershipRevision;
     state.lastProfile = now;
     state.probing = true;
+    const started = performance.now();
     try {
       const result = await worker.call('profile', { room: state.id, entryId: state.entryId }, { withMetadata: true });
       if (!watching(state)) return;
       applyClock(result, now);
       let details = readRoomDetails(result.data);
       if (!details) {
-        if (state.entryState !== 'mismatch') setEntryState(state, 'unavailable');
-        report(state, '纯数据房间详情暂不可用，可能需要更新抖音 Cookie');
+        profileFailed(state);
+        reportQuery(state, 'profile', started, 'invalid_room_details', undefined, result.data?.status_code);
         return;
       }
+      state.retryProfileAt = undefined;
+      state.profileRetryStep = 0;
+      state.recoveryRetryUsed = false;
+      checkAfterNetworkRecovery(Date.now());
       const expectedOwnerId = getRoomEntry(state.id)?.ownerId ?? state.verifiedOwnerId;
       if (expectedOwnerId && details.ownerId && details.ownerId !== expectedOwnerId) {
         if (state.entryState !== 'mismatch') {
@@ -260,11 +354,12 @@ export async function observeDouyinDirect({
       for (const channel of (details.channelIds ?? []).slice(0, 3)) {
         if (channel !== state.observer.activeChannel()) hintRoster(state, channel, 'room details');
       }
-    } catch {
-      if (watching(state) && state.entryState !== 'mismatch') setEntryState(state, 'unavailable');
-      report(state, '纯数据房间详情查询失败，稍后重试');
+    } catch (error) {
+      if (watching(state)) profileFailed(state, error);
+      reportQuery(state, 'profile', started, error?.code ?? 'profile_error', error?.httpStatus);
     } finally {
       state.probing = false;
+      profilesInFlight--;
     }
   }
 
@@ -277,10 +372,11 @@ export async function observeDouyinDirect({
     for (const [id, state] of rooms) {
       if (enabled.has(id) && entryFor(id) === state.entryId) continue;
       rooms.delete(id);
+      networkRetryRooms.delete(state);
       state.observer.dispose();
       void stopListening(state);
     }
-    const reads = [];
+    const due = [];
     for (const id of enabled) {
       let state = rooms.get(id);
       if (!state) {
@@ -294,17 +390,17 @@ export async function observeDouyinDirect({
         state.pendingRounds.delete(key);
         for (const { round, at } of item.settlements) state.observer.processRound(round, at);
       }
-      const interval = state.details?.offline ? OFFLINE_INTERVAL : state.observer.activeChannel() ? ACTIVE_INTERVAL : IDLE_INTERVAL;
-      if (!state.lastProfile || now - state.lastProfile >= interval) reads.push(readProfile(state));
+      if (!state.probing && now >= profileDueAt(state)) due.push(state);
       startListening(state, now);
       for (const channel of state.policy.channels()) void readRoster(state, channel);
     }
-    return reads;
+    return due.sort((a, b) => profileDueAt(a) - profileDueAt(b)).map(readProfile);
   }
 
   function resetRooms() {
     for (const state of rooms.values()) state.observer.dispose();
     rooms.clear();
+    networkRetryRooms.clear();
     roomIdByLiveId.clear();
   }
 

@@ -61,9 +61,10 @@ const calendarDate = new Intl.DateTimeFormat('zh-CN', {
 });
 const scoreFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 20 });
 const entryProblems = {
-  mismatch: ['房主不符', '这个入口已指向其他主播。'],
+  mismatch: ['房主不符', '入口已指向其他主播。'],
   unverified: ['身份待核实', '暂时无法核实这个入口的主播身份。'],
-  unavailable: ['入口暂不可用', '暂时无法读取直播间。如果主播已改号，可在「更多」中更换入口。'],
+  network_error: ['网络异常', '网络连接异常，正在重试。'],
+  unavailable: ['读取失败', '暂时无法读取直播间，正在重试。'],
 };
 
 let currentRequest;
@@ -469,12 +470,14 @@ function anchorCard(room, actionsOpen) {
   const paused = monitoringEnabled === false || !enabled;
   const watching = !paused && cookieRequired.hidden;
   const entryProblem = entryProblems[room.entryState];
-  const entryBlocksLive = entryProblem && (room.entryState !== 'unavailable' || (!room.live && !room.active));
+  const retrying = room.entryState === 'unavailable' || room.entryState === 'network_error';
+  const lastStatusKnown = room.live || room.active || room.offline;
+  const entryBlocksStatus = entryProblem && (!retrying || !lastStatusKnown);
   const card = element('article', 'anchor-card');
   const name = element('h2', 'anchor-name');
   const entryId = room.entryState === 'mismatch' || room.identityUnverified ? undefined : room.entryId ?? room.roomId;
   const identity = personName(roomLabel(room), room.avatarUrl, { roomId: entryId });
-  if (watching && !entryBlocksLive && room.live) {
+  if (watching && !entryBlocksStatus && room.live) {
     const avatar = identity.firstElementChild;
     const frame = element('span', 'live-avatar');
     avatar.replaceWith(frame);
@@ -484,7 +487,7 @@ function anchorCard(room, actionsOpen) {
   let badge;
   if (!watching) {
     badge = element('span', 'chip anchor-state', paused ? '已暂停' : '等待 Cookie');
-  } else if (entryBlocksLive) {
+  } else if (entryBlocksStatus) {
     badge = element('span', 'chip anchor-state anchor-entry-state', entryProblem[0]);
   } else if (room.active) {
     badge = element('span', 'chip anchor-state ' + (room.mode ? 'chip-pk' : 'chip-active'),
@@ -495,11 +498,12 @@ function anchorCard(room, actionsOpen) {
   const header = element('div', 'anchor-header');
   header.append(name, badge);
   card.append(header);
-  const problem = entryProblem && element('p', 'anchor-entry-problem', room.identityUnverified
-    ? '旧历史无法核实主播身份，保留供查看。请通过「添加主播」新建监控。' : entryProblem[1]);
+  const problem = entryProblem && (!retrying || watching) && element('p', 'anchor-entry-problem', room.identityUnverified
+    ? '旧历史无法核实主播身份，保留供查看。请通过「添加主播」新建监控。'
+    : entryProblem[1] + (retrying && lastStatusKnown ? '上次确认的直播状态可能已过期。' : ''));
   if (problem) card.append(problem);
 
-  if (watching && !entryBlocksLive && room.active) {
+  if (watching && !entryBlocksStatus && room.active) {
     const details = element('dl', 'anchor-details');
     const peers = element('ul', 'anchor-peers');
     for (const peer of room.peers ?? []) {
