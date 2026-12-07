@@ -21,9 +21,9 @@ export function createRosterRefreshPolicy() {
     confirmMembershipPush(channel, now) {
       entry(channel).confirmedAt = now;
     },
-    hint(channel, reason, now) {
+    hint(channel, reason, now, latency) {
       const value = entry(channel);
-      value.hint = { reason, at: now, version: ++version };
+      value.hint = { reason, at: now, version: ++version, latency };
       return version;
     },
     take(channel, now, active = false) {
@@ -33,7 +33,7 @@ export function createRosterRefreshPolicy() {
       if (value.inFlight || now - value.attemptedAt < backoff) return;
       if (!value.hint && (!active || now - value.confirmedAt < MEMBER_FALLBACK_MS)) return;
       const ticket = { channel, reason: value.hint?.reason ?? 'active membership guard',
-        version: value.hint?.version ?? 0 };
+        version: value.hint?.version ?? 0, ...(value.hint?.latency && { latency: value.hint.latency }) };
       value.inFlight = ticket;
       value.attemptedAt = now;
       return ticket;

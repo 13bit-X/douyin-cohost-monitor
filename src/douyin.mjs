@@ -68,6 +68,7 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
       publish({
         ...round, at: round.type === 'battle' ? Math.max(roundAt, lastPresenceAt) : roundAt,
         participants,
+        ...(round.type === 'battle' && hostSession.latency && { latency: hostSession.latency }),
         ongoing: round.startedAt ? round.startedAt < watchStartedAt : hostSession.ongoing
       });
     } else {
@@ -78,7 +79,20 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
     }
   }
 
-  function presence(snapshot, at, rosterTime = clock ? clock.estimate(at) : { at }) {
+  function presenceLatency(snapshot, evidence) {
+    const measuredAt = (evidence.rosterFinished ?? evidence.discovered).at;
+    const estimate = clock?.estimate(measuredAt);
+    const sessionStartedAt = timestampMs(snapshot.startedAt, estimate?.at ?? measuredAt);
+    if (!estimate) return { ...evidence, sessionStartedAt };
+    const offsetMs = estimate.at - measuredAt;
+    const uncertaintyMs = estimate.latestAt - estimate.at;
+    const watchStartedUpstream = watchStartedAt + offsetMs;
+    const ongoing = sessionStartedAt < watchStartedUpstream - uncertaintyMs ? true
+      : sessionStartedAt > watchStartedUpstream + uncertaintyMs ? false : undefined;
+    return { ...evidence, sessionStartedAt, ongoing, clock: { offsetMs, uncertaintyMs } };
+  }
+
+  function presence(snapshot, at, rosterTime = clock ? clock.estimate(at) : { at }, evidence) {
     if (at < lastPresenceAt) return;
     if (!snapshot.active) {
       if (active && snapshot.channelId && active !== snapshot.channelId) return;
@@ -96,9 +110,10 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
     const ongoing = snapshot.startedAt
       ? snapshot.startedAt < watchStartedAt
       : active === channelId ? verified.get(channelId).ongoing : lastPresenceAt === 0;
+    const latency = evidence && presenceLatency(snapshot, evidence);
     lastPresenceAt = at;
     active = channelId;
-    verified.set(channelId, { participants, ongoing, at });
+    verified.set(channelId, { participants, ongoing, at, latency });
 
     const waiting = [...pending.entries()].filter(([, { round }]) =>
       round.channelId === channelId && (!round.sourceRoomId || round.sourceRoomId === details.liveRoomId));
@@ -111,6 +126,7 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
       type: 'presence', active: true, channelId, at, rosterAt: rosterTime?.at ?? null, participants, ongoing,
       rosterLatestAt: rosterTime?.latestAt,
       startedAt: snapshot.startedAt, finishedBattleId: snapshot.finishedBattleId,
+      ...(latency && { latency }),
     });
     for (const [, entry] of waiting) {
       if (entry.round.type === 'settlement') processRound(entry.round, entry.at);
@@ -140,12 +156,12 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
     if (delayed) {
       pendingPresence.delete(details.liveRoomId);
       if (delayed.ordinary.active || delayed.ordinary.channelId === active) {
-        presence(delayed.ordinary, switched ? Math.max(delayed.at, at) : delayed.at, delayed.rosterTime);
+        presence(delayed.ordinary, switched ? Math.max(delayed.at, at) : delayed.at, delayed.rosterTime, delayed.evidence);
       }
     }
   }
 
-  function processLink(ordinary, at) {
+  function processLink(ordinary, at, evidence) {
     const estimate = clock ? clock.estimate(at) : { at };
     const adjustedAt = estimate?.at ?? at;
     const upstreamAt = timestampMs(ordinary.at, adjustedAt);
@@ -153,11 +169,11 @@ export function createRoomObserver({ roomId, entryId, roomIdByLiveId, ingest, is
     // Compare push and HTTP observation times in the same local clock used for presence ordering.
     const eventAt = upstreamAt == null ? at : at + upstreamAt - adjustedAt;
     if (ordinary.sourceRoomId === details?.liveRoomId) {
-      if (ordinary.active || ordinary.channelId === active) return presence(ordinary, eventAt, rosterTime);
+      if (ordinary.active || ordinary.channelId === active) return presence(ordinary, eventAt, rosterTime, evidence);
     } else {
       const last = pendingPresence.get(ordinary.sourceRoomId);
       if (!last || eventAt >= last.at) {
-        pendingPresence.set(ordinary.sourceRoomId, { ordinary, at: eventAt, rosterTime });
+        pendingPresence.set(ordinary.sourceRoomId, { ordinary, at: eventAt, rosterTime, evidence });
         if (pendingPresence.size > 5) pendingPresence.delete(pendingPresence.keys().next().value);
       }
     }

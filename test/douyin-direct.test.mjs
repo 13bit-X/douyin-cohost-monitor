@@ -36,7 +36,7 @@ function battle(id, finish = false, scoreId = '202', score = 83) {
 }
 
 async function setup(t, { first = room(2), members = [['201', '10002']], cookies = cookie, roomEntry = null,
-  onStart, logger = {} } = {}) {
+  onStart, logger = {}, measureLatency, clock, onTiming } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: started });
   const events = [];
   const calls = [];
@@ -48,6 +48,7 @@ async function setup(t, { first = room(2), members = [['201', '10002']], cookies
   let entry = roomEntry;
   const collector = await observeDouyinDirect({
     roomIds: [roomId], isEnabled: () => enabled, ingest: event => events.push(event), logger, cookies,
+    measureLatency, clock, onTiming,
     getRoomEntry: () => entry, onEntryState: (id, state) => entryStates.push({ id, state }),
     startWorker: async input => {
       handlers = input;
@@ -112,11 +113,55 @@ test('纯数据采集在同一频道的新一轮 PK 使用重新核实的主播�
   await setImmediate();
   const event = state.events.find(event => event.type === 'battle');
   assert.deepEqual(event.participants.map(person => person.id), ['101', '201', '202']);
+  assert.equal(Object.hasOwn(event, 'latency'), false);
   const presence = state.events.findLast(event => event.type === 'presence');
   assert.equal(presence.rosterAt, started + 2500);
   assert.equal(presence.participants.find(person => person.id === '202').joinedAt, started + 2000);
   await state.advance(8001);
   assert.equal(state.calls.filter(call => call.action === 'roster').length, 3);
+});
+
+test('PK 开场计时沿用核实名单的连麦开始时间和本机观测点', async t => {
+  const timings = [];
+  const state = await setup(t, {
+    first: room(2, false), measureLatency: true, onTiming: record => timings.push(record),
+    clock: { now: () => Date.now() + 100, estimate: at => ({ at: at + 100, latestAt: at + 600 }) },
+  });
+  await state.advance(2500);
+  const request = Promise.withResolvers();
+  state.setRoster(request.promise);
+  state.handlers.onPush(battle('30001'));
+  await state.advance(225);
+  const response = roster(['201', '10002', started + 2000]);
+  response.data.user[0].content.linkmic_content.join_channel_time = started + 1500;
+  request.resolve(response);
+  await setImmediate();
+
+  const event = state.events.find(event => event.type === 'battle');
+  const presence = state.events.findLast(event => event.type === 'presence');
+  assert.equal(event.startedAt, started);
+  assert.equal(event.latency, presence.latency);
+  assert.equal(event.latency.source, 'pk-push');
+  assert.equal(event.latency.sessionStartedAt, started + 2000);
+  assert.equal(event.latency.ongoing, false);
+  assert.deepEqual(event.latency.clock, { offsetMs: 100, uncertaintyMs: 500 });
+  assert.equal(event.latency.discovered.at, started + 2500);
+  assert.equal(event.latency.rosterStarted.at, started + 2500);
+  assert.equal(event.latency.rosterFinished.at, started + 2725);
+  assert.ok(event.latency.discovered.mono <= event.latency.rosterStarted.mono);
+  assert.ok(event.latency.rosterStarted.mono <= event.latency.rosterFinished.mono);
+  assert.deepEqual(timings, [{ stage: 'roster-result', roomId, channelId, reason: 'new PK round',
+    status: 'active', rosterStarted: event.latency.rosterStarted, rosterFinished: event.latency.rosterFinished }]);
+});
+
+test('校时后名单缺少连麦开始时间时保留未知分类', async t => {
+  const state = await setup(t, {
+    measureLatency: true,
+    clock: { now: () => Date.now() + 100, estimate: at => ({ at: at + 100, latestAt: at + 600 }) },
+  });
+  const opening = state.events.find(event => event.type === 'presence' && event.active);
+  assert.equal(opening.latency.sessionStartedAt, undefined);
+  assert.equal(opening.latency.ongoing, undefined);
 });
 
 test('确认下播不建立推送连接，五分钟复查后开播才建立，暂停即取消', async t => {

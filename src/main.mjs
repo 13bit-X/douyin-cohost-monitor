@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { createMonitor } from './monitor.mjs';
 import { createHistoryServer } from './history.mjs';
@@ -35,8 +36,14 @@ async function main() {
     console.warn('浏览器采集已移除，现使用 HTTP 和 WebSocket 直连。');
   }
   if (!cookieSettings.cookies.length) console.info('等待配置抖音 Cookie，历史网页仍可访问。');
+  const measureLatency = !dryRun && process.env.DOUYIN_LATENCY_LOG === '1';
+  const latencyRunId = measureLatency ? randomUUID() : undefined;
+  const onTiming = measureLatency
+    ? record => console.info(`douyin-latency ${JSON.stringify({ ...record, runId: latencyRunId })}`)
+    : undefined;
   const monitor = createMonitor({
     ...settings,
+    onTiming,
     getNotificationSettings: () => notificationSettings.current,
     ...(dryRun ? {
       async fetchImpl(_url, request) {
@@ -114,6 +121,8 @@ async function main() {
       getRoomEntry: monitor.getRoomEntry,
       onEntryState: monitor.setEntryState,
       clock: monitor.douyinClock,
+      measureLatency,
+      onTiming,
       workerPath: settings.workerPath,
       cookies: cookieSettings.cookies,
       signal: shutdown.signal,
@@ -130,6 +139,7 @@ async function main() {
     });
     if (shutdown.signal.aborted) return;
     collector.refresh();
+    if (measureLatency) onTiming({ stage: 'ready', mark: { at: Date.now(), mono: performance.now() } });
     if (dryRun) console.info('本地预览已启用，ntfy 通知使用模拟响应。');
     console.info('已配置 %d 个抖音直播间，采集方式 direct，历史网页端口 %d',
       [...monitor.roomIds()].length, settings.port);

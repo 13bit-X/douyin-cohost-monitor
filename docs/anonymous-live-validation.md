@@ -149,3 +149,17 @@ Windows 上使用 Edge 和标准 Playwright MCP 在本机测试页暂停弯弯�
 2026-12-05 在隔离的 Alpine x86_64 虚拟机中，用 Docker 29.10.1 执行 `docker build --platform linux/amd64 --tag douyin-cohost-monitor:browserless-validation .`。在 `--network none` 下分别以 `node src/main.mjs --dry-run` 和默认启动命令运行容器，后者设置合成的 `NTFY_TOPIC`。两种方式的 `/healthz` 都返回 HTTP 200，预览容器达到 Docker 的 `healthy` 状态。镜像内的 Go 采集器可执行，检查未发现 Chromium、Playwright、应用的 `node_modules`，以及 GTK 3、NSS、ALSA 和 XComposite 等浏览器相关系统包。挂载只读 `test/` 后在该镜像内运行 `node --test test/douyin-direct.test.mjs test/douyin-room-verification.test.mjs test/douyin-worker.test.mjs`，17 项通过。
 
 构建产物的 Linux AMD64 OCI 清单为 `sha256:47838ed4a820ac2ddbd18ad89c3567765b3003da0cd82741ef251b1f6a86a334`。推送至虚拟机回环地址上的临时 Registry v3，再通过 Registry API 获取同一清单。两次将 10 个 gzip 压缩层的 `layers[].size` 相加，均得到 93,126,276 字节，即 93.13 MB。Docker Hub 的 0.1.0 Linux AMD64 镜像以同口径显示为 319.5 MB，新镜像减少约 226.37 MB（70.85%）。[Docker Hub 0.1.0 镜像层](https://hub.docker.com/repository/docker/y403321959/douyin-cohost-monitor/tags/0.1.0/sha256:cf7263c2f523ed09cb0381daae75e943a4c25ca4d0b0a18b54d5e1dae122659a)
+
+## 开场延迟基线
+
+在 Windows 上使用 PowerShell 7 和 Node.js 24，保留开发实例现有 `.env`、数据目录、Cookie 和 ntfy 配置。以下命令在服务未占用端口时启动采样，日志路径可按运行区分。
+
+```powershell
+$env:DOUYIN_LATENCY_LOG = '1'
+npm.cmd start | Tee-Object -FilePath data/opening-baseline.log
+node scripts/report-opening-latency.mjs data/opening-baseline.log
+```
+
+报表基于 `douyin-latency` 日志行。项目内部阶段使用单调时钟。端到端统计用抖音提供的连麦频道开始时间和采样时可用的抖音时钟偏移，终点为 ntfy HTTP 成功响应。PK 开打时间单独使用，不代替早于开打的连麦开始时间。自然开场、已在进行的连麦、缺少可信开始时间和未建立推送连接的样本在报表中可区分。每组同时显示通知结果和各阶段的有效样本数。日志只包含标识、时间、状态和诊断字段。
+
+同一组监控房间和 ntfy 配置下，优化前后分别汇总各自日志。每版需至少 30 场有可校准开始时间且收到 ntfy 成功响应的自然开场。候选版本的端到端 P50 须不超过新基线的 80%，P90 须不高于新基线。另对照各场名单、漏报、重复通知与名单查询次数。

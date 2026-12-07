@@ -106,6 +106,42 @@ test('同一主播连麦从两个房间观察到时共享历史和首条通知',
   assert.equal(monitor.listSessions().length, 1);
 });
 
+test('开场计时关联名单确认和 ntfy 限流重试，独立于 PK 开始时间', async t => {
+  let now = ORIGIN + 1000;
+  let attempts = 0;
+  t.mock.method(Date, 'now', () => now);
+  const records = [];
+  const { monitor } = setup(t, {
+    onTiming: record => records.push(record),
+    fetchImpl: async () => new Response(null, ++attempts === 1
+      ? { status: 429, headers: { 'Retry-After': '1' } } : { status: 200 }),
+  });
+  const latency = { source: 'pk-push', sessionStartedAt: ORIGIN - 1000, ongoing: false };
+  monitor.ingest(event('battle', { battleId: '3001', startedAt: ORIGIN - 500, latency }));
+  await monitor.flush();
+  now += 1000;
+  await monitor.flush();
+
+  const [committed] = records;
+  assert.equal(committed.startedAt, latency.sessionStartedAt);
+  assert.equal(committed.ongoing, false);
+  assert.equal(committed.mark.at, ORIGIN + 1000);
+  assert.deepEqual(records.map(record => [record.stage, record.status, record.httpStatus]), [
+    ['opening-committed', 'pending', undefined],
+    ['ntfy-request', undefined, undefined],
+    ['ntfy-result', 'pending', 429],
+    ['ntfy-request', undefined, undefined],
+    ['ntfy-result', 'sent', 200],
+  ]);
+  assert.ok(records.every(record => record.channelId === '2001' && record.kind === 'PK' &&
+    record.sessionId === committed.sessionId && record.notificationId === committed.notificationId));
+  assert.ok(records.every((record, index) => index === 0 || record.mark.mono >= records[index - 1].mark.mono));
+
+  monitor.ingest(event('battle', { at: now, channelId: '2002', battleId: '3002', startedAt: now - 500 }));
+  assert.equal(records.at(-1).startedAt, null);
+  assert.equal(records.at(-1).ongoing, null);
+});
+
 test('九人连麦保存全部主播头像且在首条通知列出八位对方主播', async (t) => {
   const { monitor, messages } = setup(t);
   const avatarUrl = 'https://p3-webcast.douyinpic.com/img/fixture/avatar.png';

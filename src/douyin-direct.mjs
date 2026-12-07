@@ -13,7 +13,7 @@ const ROUND_TIMEOUT = 14_000;
 export async function observeDouyinDirect({
   roomIds, isEnabled = () => true, ingest, clock, cookies = [], workerPath,
   signal, onFatal, logger = console, startWorker = startDouyinWorker, fetchImpl,
-  getRoomEntry = () => null, onEntryState = () => {},
+  getRoomEntry = () => null, onEntryState = () => {}, measureLatency = false, onTiming,
 }) {
   signal?.throwIfAborted();
   const rooms = new Map();
@@ -26,6 +26,12 @@ export async function observeDouyinDirect({
   let nextSocketGeneration = 0;
 
   const entryFor = id => getRoomEntry(id)?.entryId ?? id;
+
+  const timingMark = at => measureLatency ? { at: at ?? Date.now(), mono: performance.now() } : undefined;
+
+  function discovery(state, source, mark) {
+    return mark ? { source, discovered: mark, connected: state.connected === true } : undefined;
+  }
 
   function watching(state) {
     return !closing && !replacing && !signal?.aborted && rooms.get(state.id) === state &&
@@ -63,18 +69,26 @@ export async function observeDouyinDirect({
     const { liveRoomId, ownerId } = state.details;
     const revision = state.membershipRevision;
     let snapshot;
+    const rosterStarted = timingMark();
+    const rosterDiscovery = ticket.latency ?? discovery(state, 'roster-fallback', rosterStarted);
+    let rosterFinished;
+    let rosterStatus = 'error';
     try {
       const result = await worker.call('roster', {
         room: state.id, entryId: state.entryId, liveId: liveRoomId, channelId, anchorId: ownerId,
       },
         { withMetadata: true });
+      rosterFinished = timingMark();
+      rosterStatus = 'superseded';
       if (!watching(state) || state.details?.liveRoomId !== liveRoomId || state.details.ownerId !== ownerId ||
         state.details.offline) return;
       applyClock(result, at);
       if (state.membershipRevision !== revision) return;
       snapshot = readHostRoster(result.data, state.details, { channelId, liveRoomId }, clock?.now() ?? Date.now());
+      rosterStatus = snapshot ? (snapshot.active ? 'active' : 'inactive') : 'invalid';
       if (!snapshot) return;
       const sampledAt = Date.now();
+      const latency = rosterDiscovery && { ...rosterDiscovery, rosterStarted, rosterFinished };
       const settlements = [];
       if (snapshot.active) {
         for (const { round, version, receivedAt, settlements: pendingSettlements } of state.pendingRounds.values()) {
@@ -85,17 +99,25 @@ export async function observeDouyinDirect({
         }
         if (snapshot.battle) rememberRound(state, snapshot.battle);
       }
-      if (state.observer.presence(snapshot, sampledAt)) state.membershipRevision++;
+      if (state.observer.presence(snapshot, sampledAt, undefined, latency)) state.membershipRevision++;
       for (const { round, at } of settlements) state.observer.processRound(round, at);
     } catch {
       report(state, '连麦名单查询失败，稍后重试');
     } finally {
       state.policy.finish(ticket, Boolean(snapshot), Date.now());
+      if (rosterStarted && onTiming) {
+        try {
+          onTiming({ stage: 'roster-result', roomId: state.id, channelId, reason: ticket.reason,
+            status: rosterStatus, rosterStarted, rosterFinished: rosterFinished ?? timingMark() });
+        } catch {
+          report(state, '记录连麦名单计时失败');
+        }
+      }
     }
   }
 
-  function hintRoster(state, channelId, reason) {
-    const version = state.policy.hint(channelId, reason, Date.now());
+  function hintRoster(state, channelId, reason, latency) {
+    const version = state.policy.hint(channelId, reason, Date.now(), latency);
     void readRoster(state, channelId);
     return version;
   }
@@ -105,18 +127,19 @@ export async function observeDouyinDirect({
     if (!state || !watching(state) || !state.socketGeneration || state.socketGeneration !== generation ||
       state.details?.broadcasting !== true) return;
     const at = Date.now();
+    const received = timingMark(at);
     try {
       const message = { method, payload: Buffer.from(payload, 'base64') };
       const ordinary = decodeLinkMessage(message);
       if (ordinary) {
-        if (state.observer.processLink(ordinary, at)) {
+        if (state.observer.processLink(ordinary, at, discovery(state, 'link-push', received))) {
           state.membershipRevision++;
           if (ordinary.active) state.policy.confirmMembershipPush(ordinary.channelId, at);
         }
       } else if (/^(?:Webcast)?LinkMessage$/.test(method) && at - (state.lastMembershipHint ?? 0) >= 4000) {
         state.lastMembershipHint = at;
         const channel = state.observer.activeChannel();
-        if (channel) hintRoster(state, channel, 'membership update');
+        if (channel) hintRoster(state, channel, 'membership update', discovery(state, 'membership-hint', received));
         else void readProfile(state);
       }
       const round = decodeBattle(message);
@@ -133,7 +156,7 @@ export async function observeDouyinDirect({
           }
         } else {
           if (!state.rounds.has(key) && !state.pendingRounds.has(key)) {
-            const version = state.policy.hint(round.channelId, 'new PK round', at);
+            const version = state.policy.hint(round.channelId, 'new PK round', at, discovery(state, 'pk-push', received));
             state.pendingRounds.set(key, { round, version, receivedAt: at, settlements: [] });
             if (state.pendingRounds.size > 16) state.pendingRounds.delete(state.pendingRounds.keys().next().value);
             void readRoster(state, round.channelId);
@@ -192,6 +215,7 @@ export async function observeDouyinDirect({
     state.probing = true;
     try {
       const result = await worker.call('profile', { room: state.id, entryId: state.entryId }, { withMetadata: true });
+      const discovered = timingMark();
       if (!watching(state)) return;
       applyClock(result, now);
       let details = readRoomDetails(result.data);
@@ -258,7 +282,9 @@ export async function observeDouyinDirect({
       }
       startListening(state, Date.now());
       for (const channel of (details.channelIds ?? []).slice(0, 3)) {
-        if (channel !== state.observer.activeChannel()) hintRoster(state, channel, 'room details');
+        if (channel !== state.observer.activeChannel()) {
+          hintRoster(state, channel, 'room details', discovery(state, 'room-details', discovered));
+        }
       }
     } catch {
       if (watching(state) && state.entryState !== 'mismatch') setEntryState(state, 'unavailable');

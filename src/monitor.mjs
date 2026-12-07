@@ -291,7 +291,7 @@ function createSchema(db) {
 
 export function createMonitor({
   databasePath, rooms: configuredRooms, getNotificationSettings = () => ({ enabled: false }),
-  fetchImpl = fetch, logger = console,
+  fetchImpl = fetch, logger = console, onTiming,
 }) {
   const db = new DatabaseSync(databasePath);
   const douyinClock = createDouyinClock();
@@ -304,6 +304,14 @@ export function createMonitor({
 
   function dashboardChanged() {
     for (const listener of dashboardListeners) listener();
+  }
+
+  function reportTiming(record, mark = { at: Date.now(), mono: performance.now() }) {
+    try {
+      onTiming({ ...record, mark });
+    } catch {
+      logger.warn?.('记录连麦耗时失败');
+    }
   }
 
   createSchema(db);
@@ -405,7 +413,8 @@ export function createMonitor({
     openJoinBatch: db.prepare(`SELECT id, join_candidates FROM notifications
       WHERE session_id = ? AND join_deadline > ? AND status = 'pending' ORDER BY id DESC LIMIT 1`),
     updateJoinBatch: db.prepare('UPDATE notifications SET join_candidates = ? WHERE id = ?'),
-    ready: db.prepare(`SELECT n.id, n.session_id, n.payload, n.join_candidates, r.current_members, s.ended_at
+    ready: db.prepare(`SELECT n.id, n.session_id, n.payload, n.join_candidates, n.kind AS notification_kind,
+      r.current_members, s.ended_at, s.kind, s.channel_id
       FROM notifications n JOIN sessions s ON s.id = n.session_id
       LEFT JOIN notification_rosters r ON r.session_id = s.id
       WHERE n.status = 'pending' AND n.available_at <= ?
@@ -718,7 +727,15 @@ export function createMonitor({
     const session = queries.addSession.get(event.channelId, kind, startedAt, event.at, endedAt);
     const payload = JSON.stringify(notificationPayload(event, kind));
     const status = getNotificationSettings().enabled && endedAt == null ? 'pending' : 'skipped';
-    queries.enqueue.run(session.id, 'opening', status, payload, Date.now());
+    const { lastInsertRowid: notificationId } = queries.enqueue.run(session.id, 'opening', status, payload, Date.now());
+    if (onTiming) {
+      event.openingTiming = {
+        stage: 'opening-committed', sessionId: session.id, notificationId, channelId: event.channelId,
+        kind, roomId: event.roomId, eventType: event.type, status, ended: endedAt != null,
+        startedAt: asTime(event.latency?.sessionStartedAt), ongoing: event.latency?.ongoing ?? null,
+        latency: event.latency,
+      };
+    }
     if (endedAt == null) {
       for (const person of sessionParticipants(event)) {
         const uid = douyinId(person.id);
@@ -885,6 +902,7 @@ export function createMonitor({
       startedAt: asTime(input.startedAt),
       channelId: asId(input.channelId),
       battleId: asId(input.battleId),
+      openingTiming: undefined,
     };
     if (!event.roomId || event.at == null || !isEnabled(event.roomId)) return;
     const { entryId, ownerId, identityUnverified } = getRoomEntry(event.roomId);
@@ -927,6 +945,15 @@ export function createMonitor({
       db.exec('ROLLBACK');
       throw error;
     }
+    if (event.openingTiming) {
+      const mark = { at: Date.now(), mono: performance.now() };
+      const estimate = douyinClock.estimate(mark.at);
+      if (estimate) {
+        event.openingTiming.clockOffsetMs = estimate.at - mark.at;
+        event.openingTiming.clockUncertaintyMs = estimate.latestAt - estimate.at;
+      }
+      reportTiming(event.openingTiming, mark);
+    }
     updateLive(event, result?.observed, result?.playing);
     dashboardChanged();
   }
@@ -934,23 +961,36 @@ export function createMonitor({
   async function publish(notification, { serverUrl, topic, token }) {
     const headers = { 'Content-Type': 'application/json' };
     if (token) headers.Authorization = `Bearer ${token}`;
+    const timing = onTiming && notification.notification_kind === 'opening' ? {
+      sessionId: notification.session_id, notificationId: notification.id,
+      channelId: notification.channel_id, kind: notification.kind,
+    } : null;
+    let resultMark;
+    const result = (status, at, httpStatus = null) => {
+      if (timing) reportTiming({ ...timing, stage: 'ntfy-result', status, httpStatus }, resultMark);
+      return { status, at };
+    };
     try {
-      const response = await fetchImpl(serverUrl, {
+      const request = {
         method: 'POST', headers, body: JSON.stringify({ ...JSON.parse(notification.payload), topic }),
         redirect: 'error', signal: AbortSignal.timeout(5000),
-      });
+      };
+      if (timing) reportTiming({ ...timing, stage: 'ntfy-request' });
+      const response = await fetchImpl(serverUrl, request);
+      if (timing) resultMark = { at: Date.now(), mono: performance.now() };
       if (response.body) void response.body.cancel().catch(() => {});
-      if (response.ok) return { status: 'sent', at: Date.now() };
+      if (response.ok) return result('sent', Date.now(), response.status);
       logger.warn?.(`ntfy 返回 HTTP ${response.status}，通知记录 ${notification.id}`);
       if (response.status === 429) {
         const header = response.headers.get('Retry-After');
         const retryAt = header && /^\d+$/.test(header) ? Date.now() + Number(header) * 1000 : asTime(header);
-        return { status: 'pending', at: Math.max(Date.now() + 1000, retryAt ?? Date.now() + 60000) };
+        return result('pending', Math.max(Date.now() + 1000, retryAt ?? Date.now() + 60000), response.status);
       }
-      return { status: response.status >= 500 || response.status === 408 ? 'unknown' : 'failed', at: Date.now() };
+      return result(response.status >= 500 || response.status === 408 ? 'unknown' : 'failed', Date.now(), response.status);
     } catch {
+      if (timing && !resultMark) resultMark = { at: Date.now(), mono: performance.now() };
       logger.warn?.(`ntfy 发送结果未知，通知记录 ${notification.id}`);
-      return { status: 'unknown', at: Date.now() };
+      return result('unknown', Date.now());
     }
   }
 
