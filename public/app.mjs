@@ -7,6 +7,7 @@ const pagination = document.querySelector('#history-pagination');
 const previousPage = document.querySelector('#history-prev');
 const nextPage = document.querySelector('#history-next');
 const pageLabel = document.querySelector('#history-page');
+const historyFilterStatus = document.querySelector('#history-filter-status');
 const refreshButton = document.querySelector('#refresh');
 const addAnchorButton = document.querySelector('#add-anchor');
 const anchorDialog = document.querySelector('#anchor-dialog');
@@ -69,6 +70,7 @@ const entryProblems = {
 
 let currentRequest;
 let renderedSessions;
+let appliedFilters = { roomId: roomFilter.value, limit: limitFilter.value };
 let pageCursors = [''];
 let nextCursor;
 let renderedRoomOptions;
@@ -92,12 +94,32 @@ let reconnecting = false;
 let connectionGeneration = 0;
 const monitoringRequests = new Set();
 const monitoringErrors = new Set();
+const cardKeys = new WeakMap();
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function updateCard(current, key, create) {
+  if (current && cardKeys.get(current) === key) return current;
+  const card = create();
+  cardKeys.set(card, key);
+  return card;
+}
+
+function renderCards(list, cards) {
+  const retained = new Set(cards);
+  for (const child of [...list.children]) {
+    if (!retained.has(child)) child.remove();
+  }
+  let next = list.firstElementChild;
+  for (const card of cards) {
+    if (card === next) next = card.nextElementSibling;
+    else list.insertBefore(card, next);
+  }
 }
 
 function timeNode(value, format = timestamp) {
@@ -143,15 +165,24 @@ function personForScore(participants, score) {
 const fullNamePopover = element('div', 'full-name-popover');
 fullNamePopover.popover = 'auto';
 document.body.append(fullNamePopover);
-window.addEventListener('scroll', () => {
-  if (fullNamePopover.matches(':popover-open')) fullNamePopover.hidePopover();
-}, { passive: true });
+let fullNameSource;
+window.addEventListener('scroll', positionFullName, { passive: true });
+window.addEventListener('resize', positionFullName);
 
 function revealFullName(label) {
   if (fullNamePopover.matches(':popover-open')) fullNamePopover.hidePopover();
+  fullNameSource = label;
   fullNamePopover.textContent = label.textContent;
   fullNamePopover.showPopover({ source: label });
-  const bounds = label.getBoundingClientRect();
+}
+
+function positionFullName() {
+  if (!fullNamePopover.matches(':popover-open')) return;
+  const bounds = fullNameSource.getBoundingClientRect();
+  if (!fullNameSource.isConnected || bounds.bottom <= 0 || bounds.top >= window.innerHeight) {
+    fullNamePopover.hidePopover();
+    return;
+  }
   const left = Math.min(bounds.left, document.documentElement.clientWidth - fullNamePopover.offsetWidth - 8);
   const top = bounds.bottom + fullNamePopover.offsetHeight + 8 > window.innerHeight
     ? bounds.top - fullNamePopover.offsetHeight - 4 : bounds.bottom + 4;
@@ -197,6 +228,7 @@ function personName(name, avatarUrl, { className, roomId, liveRoomId, history = 
     label.addEventListener('click', (event) => {
       event.preventDefault();
       revealFullName(label);
+      positionFullName();
     });
   }
   person.append(avatar, label);
@@ -474,6 +506,7 @@ function anchorCard(room, actionsOpen) {
   const lastStatusKnown = room.live || room.active || room.offline;
   const entryBlocksStatus = entryProblem && (!retrying || !lastStatusKnown);
   const card = element('article', 'anchor-card');
+  card.dataset.roomId = room.roomId;
   const name = element('h2', 'anchor-name');
   const entryId = room.entryState === 'mismatch' || room.identityUnverified ? undefined : room.entryId ?? room.roomId;
   const identity = personName(roomLabel(room), room.avatarUrl, { roomId: entryId });
@@ -593,11 +626,28 @@ function renderAnchors(rooms) {
   ]);
   if (renderedAnchors === key) return;
   renderedAnchors = key;
-  const focused = anchorList.contains(document.activeElement) && document.activeElement.dataset;
-  const openActions = new Set([...anchorList.querySelectorAll('.anchor-actions[open]')].map(actions => actions.dataset.roomId));
-  const cards = rooms.map(room => anchorCard(room, openActions.has(room.roomId)));
-  anchorList.replaceChildren(...(cards.length ? cards : [element('p', 'empty', '暂无监控主播。')]));
-  if (focused?.anchorControl) findAnchorControl(focused.roomId, focused.anchorControl)?.focus({ preventScroll: true });
+  const activeControl = document.activeElement;
+  const focusedCard = activeControl?.closest('.anchor-card');
+  const currentCards = new Map([...anchorList.children].map(card => [card.dataset.roomId, card]));
+  const cards = rooms.map(({ lastSeenAt, ...room }) => {
+    const current = currentCards.get(room.roomId);
+    const key = JSON.stringify([monitoringEnabled, cookieRequired.hidden, room,
+      monitoringRequests.has(room.roomId), monitoringErrors.has(room.roomId)]);
+    return updateCard(current, key, () => anchorCard(room, current?.querySelector('.anchor-actions')?.open));
+  });
+  renderCards(anchorList, cards.length ? cards : [element('p', 'empty', '暂无监控主播。')]);
+  if (focusedCard && document.activeElement !== activeControl) {
+    const roomId = focusedCard.dataset.roomId;
+    const replacement = cards.find(card => card.dataset.roomId === roomId);
+    if (activeControl.dataset.anchorControl) {
+      const control = findAnchorControl(roomId, activeControl.dataset.anchorControl);
+      (control?.getClientRects().length ? control : findAnchorControl(roomId, 'more'))?.focus({ preventScroll: true });
+    } else if (activeControl.matches('a.person-text')) {
+      const selector = activeControl.closest('.anchor-name') ? '.anchor-name a' : '.anchor-peers a';
+      const link = replacement && [...replacement.querySelectorAll(selector)].find(link => link.href === activeControl.href);
+      (link ?? replacement?.querySelector('.anchor-name a') ?? findAnchorControl(roomId, 'more'))?.focus({ preventScroll: true });
+    }
+  }
 }
 
 function findAnchorControl(roomId, action) {
@@ -738,6 +788,13 @@ function renderPagination(loading = false) {
   if (pageLabel.textContent !== label) pageLabel.textContent = label;
 }
 
+function matchingHistoryName(entry, replacement, label) {
+  const index = [...entry.querySelectorAll('.person-text')].indexOf(label);
+  const names = [...replacement.querySelectorAll('.person-text')];
+  return names[index]?.textContent === label.textContent && names[index].getClientRects().length ? names[index]
+    : names.find(name => name.textContent === label.textContent && name.getClientRects().length);
+}
+
 function renderSessions(sessions) {
   const key = JSON.stringify([roomFilter.value, pageCursors.length, sessions]);
   if (renderedSessions === key) return;
@@ -755,26 +812,48 @@ function renderSessions(sessions) {
     return;
   }
 
-  const open = new Set([...sessionList.querySelectorAll('details[open]')].map(node => node.dataset.sessionId));
+  const currentCards = new Map([...sessionList.children].map(card => [card.dataset.sessionId, card]));
   const activeControl = document.activeElement;
   const focusedEntry = activeControl?.closest('.session');
-  const focusedName = activeControl?.matches('.person-text') ? activeControl.textContent : null;
-  const nameIndex = focusedName
-    ? [...focusedEntry.querySelectorAll('.person-text')].indexOf(activeControl) : -1;
-  const openName = fullNamePopover.matches(':popover-open');
-  const restoreName = openName && focusedName === fullNamePopover.textContent;
-  const entries = sessions.map(session => sessionCard(session, open.has(String(session.id))));
-  if (openName) fullNamePopover.hidePopover();
-  sessionList.replaceChildren(...entries);
-  updateTimers();
+  const popoverEntry = fullNamePopover.matches(':popover-open') ? fullNameSource.closest('.session') : null;
+  const entries = sessions.map(({ channelId, notificationStatus, ...session }) => {
+    const current = currentCards.get(String(session.id));
+    return updateCard(current, JSON.stringify([roomFilter.value, session]), () => sessionCard(session, current?.open));
+  });
   const replacement = entries.find(entry => entry.dataset.sessionId === focusedEntry?.dataset.sessionId);
-  if (replacement) {
-    const names = [...replacement.querySelectorAll('.person-text')];
-    const name = names[nameIndex]?.textContent === focusedName ? names[nameIndex]
-      : names.find(label => label.textContent === focusedName && label.getClientRects().length);
-    (name ?? replacement.querySelector('summary') ?? names[0])?.focus({ preventScroll: true });
-    if (restoreName && name?.matches('button')) revealFullName(name);
+  const popoverReplacement = entries.find(entry => entry.dataset.sessionId === popoverEntry?.dataset.sessionId);
+  const restoreName = popoverEntry && popoverReplacement !== popoverEntry;
+  if (restoreName) fullNamePopover.hidePopover();
+  renderCards(sessionList, entries);
+  updateTimers();
+  if (replacement && document.activeElement !== activeControl) {
+    const name = activeControl.matches('.person-text') && matchingHistoryName(focusedEntry, replacement, activeControl);
+    (name || replacement.querySelector('summary, .person-text'))?.focus({ preventScroll: true });
   }
+  if (restoreName && popoverReplacement) {
+    const label = matchingHistoryName(popoverEntry, popoverReplacement, fullNameSource);
+    if (label?.matches('button')) revealFullName(label);
+  }
+}
+
+function visibleCard(list, ids, key) {
+  const bounds = list.getBoundingClientRect();
+  if (bounds.top >= 0 || bounds.bottom <= 0) return;
+  const nextIds = new Set(ids.map(String));
+  for (const card of list.children) {
+    const id = card.dataset[key];
+    if (!nextIds.has(id)) continue;
+    const { top, bottom } = card.getBoundingClientRect();
+    if (bottom > 0 && top < window.innerHeight) return { list, key, id, top };
+  }
+}
+
+function restoreReadingPosition(position) {
+  if (!position) return;
+  const card = [...position.list.children].find(card => card.dataset[position.key] === position.id);
+  if (!card) return;
+  const offset = card.getBoundingClientRect().top - position.top;
+  if (Math.abs(offset) >= 1) window.scrollBy({ top: offset, behavior: 'instant' });
 }
 
 async function getJson(path, signal) {
@@ -865,7 +944,7 @@ function disconnectLiveUpdates() {
   liveConnected = false;
 }
 
-async function load({ queryChanged = false, automatic = false, cursors = queryChanged ? [''] : pageCursors } = {}) {
+async function load({ automatic = false, cursors } = {}) {
   clearTimeout(refreshTimer);
   clearTimeout(reconciliationTimer);
   refreshTimer = undefined;
@@ -876,24 +955,24 @@ async function load({ queryChanged = false, automatic = false, cursors = queryCh
   const generation = connectionGeneration;
   const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
   status.setAttribute('aria-live', automatic && !reconnecting ? 'off' : 'polite');
-  if (queryChanged) {
-    pageCursors = cursors;
-    nextCursor = null;
-    renderedSessions = undefined;
-    sessionList.replaceChildren();
-    total.textContent = active.textContent = settled.textContent = '—';
-    if (!reconnecting) status.textContent = '正在加载记录…';
+  const filters = { roomId: roomFilter.value, limit: limitFilter.value };
+  const filtersChanged = filters.roomId !== appliedFilters.roomId || filters.limit !== appliedFilters.limit;
+  cursors = filtersChanged ? [''] : cursors ?? pageCursors;
+  if (filtersChanged || !automatic) {
+    historyFilterStatus.classList.remove('status-error');
+    historyFilterStatus.textContent = filtersChanged ? '正在加载筛选结果…' : '';
   }
   anchorList.setAttribute('aria-busy', 'true');
   sessionList.setAttribute('aria-busy', 'true');
   if (!automatic) refreshButton.disabled = true;
   renderPagination(!automatic);
-  const params = new URLSearchParams({ limit: limitFilter.value });
-  if (roomFilter.value) params.set('roomId', roomFilter.value);
+  const params = new URLSearchParams({ limit: filters.limit });
+  if (filters.roomId) params.set('roomId', filters.roomId);
   const before = cursors.at(-1);
   if (before) params.set('before', before);
   let pageLoadFailed = false;
   let retryRefresh = false;
+  let readingPosition;
 
   try {
     const [roomData, sessionData] = await Promise.all([
@@ -902,6 +981,10 @@ async function load({ queryChanged = false, automatic = false, cursors = queryCh
     ]);
     if (currentRequest !== request) return;
     const { rooms, removedHistoryRooms, sampledAt, receivedAt, monitoringEnabled: masterEnabled } = roomData;
+    if (automatic) {
+      readingPosition = visibleCard(sessionList, sessionData.sessions.map(session => session.id), 'sessionId')
+        ?? visibleCard(anchorList, rooms.map(room => room.roomId), 'roomId');
+    }
     historyRetentionDays = roomData.historyRetentionDays;
     monitoringEnabled = masterEnabled !== false;
     cookieRequired.hidden = roomData.douyinCookieConfigured !== false;
@@ -913,13 +996,16 @@ async function load({ queryChanged = false, automatic = false, cursors = queryCh
     pkExpiresAt = rooms.reduce((earliest, room) => room.timer?.direction === 'down'
       ? Math.min(earliest, room.timer.target + 3001) : earliest, Infinity);
     updateTimers();
-    if (roomFilter.value !== (params.get('roomId') ?? '')) {
-      void load({ queryChanged: true });
+    if (roomFilter.value !== filters.roomId) {
+      restoreReadingPosition(readingPosition?.list === anchorList ? readingPosition : undefined);
+      void load({ automatic });
       return;
     }
+    appliedFilters = filters;
     pageCursors = cursors;
     nextCursor = sessionData.nextCursor;
     renderSessions(sessionData.sessions);
+    if (filtersChanged) historyFilterStatus.textContent = '';
     if (liveConnected && generation === connectionGeneration) reconnecting = false;
     if (!reconnecting) {
       status.classList.remove('status-error');
@@ -927,12 +1013,21 @@ async function load({ queryChanged = false, automatic = false, cursors = queryCh
     }
   } catch (error) {
     if (currentRequest !== request || error.name === 'AbortError') return;
-    pageLoadFailed = cursors !== pageCursors;
+    if (filtersChanged) {
+      if ([...roomFilter.options].some(option => option.value === appliedFilters.roomId)) {
+        roomFilter.value = appliedFilters.roomId;
+      }
+      limitFilter.value = appliedFilters.limit;
+      historyFilterStatus.classList.add('status-error');
+      historyFilterStatus.textContent = renderedSessions === undefined
+        ? '筛选失败，请重试。' : '筛选失败，仍显示上次加载的记录。';
+    }
+    pageLoadFailed = !filtersChanged && cursors !== pageCursors;
     retryRefresh = automatic || reconnecting;
     if (!reconnecting) {
       status.classList.add('status-error');
-      status.textContent = renderedAnchors !== undefined
-        ? '刷新失败，主播卡片显示上次读取的状态。'
+      status.textContent = renderedSessions !== undefined
+        ? '加载失败，继续显示上次读取的主播状态和记录。'
         : '暂时无法读取主播状态和记录，请稍后刷新。';
     }
   } finally {
@@ -943,6 +1038,8 @@ async function load({ queryChanged = false, automatic = false, cursors = queryCh
       refreshButton.disabled = false;
       renderPagination();
       if (pageLoadFailed) pageLabel.textContent += ' · 加载失败';
+      restoreReadingPosition(readingPosition);
+      positionFullName();
       // Reconcile settings and other changes that are outside the live stream.
       reconciliationTimer = setTimeout(scheduleRefresh, 15_000);
       if (refreshPending) scheduleRefresh();
@@ -1091,12 +1188,12 @@ anchorList.addEventListener('click', event => {
   }
   if (roomFilter.value !== roomId) {
     roomFilter.value = roomId;
-    void load({ queryChanged: true });
+    void load();
   }
   roomFilter.focus();
 });
-roomFilter.addEventListener('change', () => { void load({ queryChanged: true }); });
-limitFilter.addEventListener('change', () => { void load({ queryChanged: true }); });
+roomFilter.addEventListener('change', () => { void load(); });
+limitFilter.addEventListener('change', () => { void load(); });
 previousPage.addEventListener('click', () => { void load({ cursors: pageCursors.slice(0, -1) }); });
 nextPage.addEventListener('click', () => { void load({ cursors: [...pageCursors, nextCursor] }); });
 setInterval(updateTimers, 250);

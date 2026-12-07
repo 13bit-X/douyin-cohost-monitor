@@ -423,6 +423,8 @@ a.button { display: inline-flex; align-items: center; text-decoration: none; }
 }
 .status { margin: .55rem 0 .85rem; color: var(--muted); font-size: .8rem; }
 .status-error { color: var(--danger); }
+.history-filter-status { min-height: 1.4em; margin: 0 0 .35rem; color: var(--muted); font-size: .8rem; }
+.history-filter-status.status-error { color: var(--danger); }
 .session-list { display: grid; gap: .55rem; }
 .empty { margin: 0; border: 1px dashed var(--control-border); border-radius: .65rem; padding: clamp(1.3rem, 6vw, 3.5rem) 1rem; text-align: center; color: var(--muted); line-height: 1.7; }
 .session { border: 1px solid var(--line); border-radius: .65rem; overflow: clip; }
