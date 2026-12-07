@@ -230,21 +230,25 @@ func (w *worker) query(current *session, r *room, cmd command) {
 	if err := w.withRoomRequest(ctx, r, func() error {
 		response, err := r.snapshot(ctx, cmd)
 		if err != nil {
-			answer.Failure, answer.HTTPStatus = snapshotFailure(response, err)
-			if response != nil && response.StatusCode == http.StatusTooManyRequests {
+			answer.Failure, answer.HTTPStatus = snapshotTransportFailure(err)
+			return err
+		}
+		if failure := snapshotResponseFailure(response); failure != "" {
+			answer.Failure, answer.HTTPStatus = failure, response.StatusCode
+			if response.StatusCode == http.StatusTooManyRequests {
 				answer.RetryAfterMS = retryAfterMillis(response.HeaderGet("Retry-After"), time.Now())
 			}
-			return err
+			return nil
 		}
 		answer.Data = json.RawMessage(response.Body)
 		answer.Date = response.HeaderGet("date")
 		answer.Age = response.HeaderGet("age")
 		return nil
-	}); err != nil {
+	}); err != nil && answer.Failure == "" {
+		answer.Failure = "request_queue"
+	}
+	if answer.Failure != "" {
 		answer.Error = "无法读取直播间数据"
-		if answer.Failure == "" {
-			answer.Failure = "request_queue"
-		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -332,18 +336,7 @@ func retryAfterMillis(value string, now time.Time) *int64 {
 	return &milliseconds
 }
 
-func snapshotFailure(response *douyin.Response, err error) (string, int) {
-	if response != nil {
-		switch {
-		case response.StatusCode != 200:
-			return "http_status", response.StatusCode
-		case len(response.Body) > maxPacketSize:
-			return "response_too_large", response.StatusCode
-		default:
-			return "invalid_json", response.StatusCode
-		}
-	}
-
+func snapshotTransportFailure(err error) (string, int) {
 	var dns *net.DNSError
 	var timeout net.Error
 	var op *net.OpError

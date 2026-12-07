@@ -62,14 +62,19 @@ test('纯数据采集器走标准输入和输出，保留大整数及 HTTP 时�
   assert.deepEqual(pushes, [{ kind: 'push', room: '10001', method: 'WebcastLinkMessage', payload: 'YWJj' }]);
   assert.deepEqual(sockets, [{ kind: 'socket', room: '10001', connected: true }]);
   await assert.rejects(worker.call('error'), { message: '纯数据采集请求失败', code: 'worker_error' });
-  await assert.rejects(worker.call('proxy-error'), { message: '纯数据采集请求失败', code: 'proxy_http', httpStatus: 502 });
 });
 
 test('采集器仅传递 429 的有效等待时间，保留零值', async t => {
   const worker = await startFixture();
   t.after(() => worker.close());
   await assert.rejects(worker.call('rate-limit'), { code: 'http_status', httpStatus: 429, retryAfterMs: 0 });
-  await assert.rejects(worker.call('proxy-error'), error => error.httpStatus === 502 && !('retryAfterMs' in error));
+  await assert.rejects(worker.call('proxy-error'), error => {
+    assert.equal(error.message, '纯数据采集请求失败');
+    assert.equal(error.code, 'proxy_http');
+    assert.equal(error.httpStatus, 502);
+    assert.ok(!('retryAfterMs' in error));
+    return true;
+  });
   await assert.rejects(worker.call('invalid-retry-after'), error => error.httpStatus === 429 && !('retryAfterMs' in error));
 });
 

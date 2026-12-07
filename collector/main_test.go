@@ -107,21 +107,36 @@ func TestRetryAfterMillis(t *testing.T) {
 
 type statusTransport struct {
 	*douyin.HTTPClient
-	status int
+	response douyin.Response
 }
 
 func (s statusTransport) Get(context.Context, string, douyin.Headers, string) (*douyin.Response, error) {
-	return &douyin.Response{
-		StatusCode: s.status,
-		Header:     map[string][]string{"Retry-After": {"0"}},
-		Body:       []byte("synthetic response"),
-	}, nil
+	return &s.response, nil
 }
 
-func TestWorkerReportsRetryAfterOnlyOnRateLimit(t *testing.T) {
-	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			client, err := douyin.NewClient("fixture=value", douyin.Options{Transport: statusTransport{status: status}})
+func TestWorkerValidatesSnapshotResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    []byte
+		failure string
+	}{
+		{"object", http.StatusOK, []byte(" \t{}\n"), ""},
+		{"array", http.StatusOK, []byte("[]"), ""},
+		{"scalar", http.StatusOK, []byte("null"), "invalid_json"},
+		{"invalid JSON", http.StatusOK, []byte("{"), "invalid_json"},
+		{"empty", http.StatusOK, []byte(" \r\n"), "invalid_json"},
+		{"oversized", http.StatusOK, make([]byte, maxPacketSize+1), "response_too_large"},
+		{"rate limited", http.StatusTooManyRequests, []byte("synthetic response"), "http_status"},
+		{"unavailable", http.StatusServiceUnavailable, []byte("{}"), "http_status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := douyin.Response{
+				StatusCode: tc.status,
+				Header:     map[string][]string{"Retry-After": {"0"}},
+				Body:       tc.body,
+			}
+			client, err := douyin.NewClient("fixture=value", douyin.Options{Transport: statusTransport{response: response}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,11 +149,17 @@ func TestWorkerReportsRetryAfterOnlyOnRateLimit(t *testing.T) {
 			if err := json.Unmarshal(output.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.HTTPStatus != status || got.Failure != "http_status" {
+			if tc.failure == "" {
+				if got.Error != "" || got.Failure != "" || !json.Valid(got.Data) || got.RetryAfterMS != nil {
+					t.Fatalf("unexpected successful result: %s", output.String())
+				}
+				return
+			}
+			if got.Error == "" || len(got.Data) != 0 || got.HTTPStatus != tc.status || got.Failure != tc.failure {
 				t.Fatalf("unexpected result: %s", output.String())
 			}
-			if status == http.StatusTooManyRequests && (got.RetryAfterMS == nil || *got.RetryAfterMS != 0) ||
-				status != http.StatusTooManyRequests && got.RetryAfterMS != nil {
+			if tc.status == http.StatusTooManyRequests && (got.RetryAfterMS == nil || *got.RetryAfterMS != 0) ||
+				tc.status != http.StatusTooManyRequests && got.RetryAfterMS != nil {
 				t.Fatalf("unexpected retryAfterMs: %s", output.String())
 			}
 		})
