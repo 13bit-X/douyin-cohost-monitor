@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -84,10 +85,21 @@ func (r *room) snapshot(ctx context.Context, cmd command) (*douyin.Response, err
 			r.client.Cookie.Set(c.Name, c.Value)
 		}
 	}
-	if err := validJSONResponse(response); err != nil {
-		return nil, err
-	}
 	return response, nil
+}
+
+func snapshotResponseFailure(response *douyin.Response) string {
+	if response.StatusCode != http.StatusOK {
+		return "http_status"
+	}
+	if len(response.Body) > maxPacketSize {
+		return "response_too_large"
+	}
+	body := bytes.TrimLeft(response.Body, " \t\r\n")
+	if len(body) == 0 || (body[0] != '{' && body[0] != '[') || !json.Valid(body) {
+		return "invalid_json"
+	}
+	return ""
 }
 
 type handshake struct {

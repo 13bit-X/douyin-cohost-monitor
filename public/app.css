@@ -471,7 +471,6 @@ a.button { display: inline-flex; align-items: center; text-decoration: none; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.session .person-text:hover { text-decoration: underline; }
 .full-name-popover {
   position: fixed;
   inset: auto;
@@ -486,7 +485,7 @@ a.button { display: inline-flex; align-items: center; text-decoration: none; }
   overflow-wrap: anywhere;
 }
 a.person-text { color: inherit; text-decoration: none; }
-a.person-text:hover { color: var(--accent); }
+a.person-text:hover, .session button.person-text:hover { color: var(--accent); }
 .person-avatar {
   position: relative;
   display: inline-grid;

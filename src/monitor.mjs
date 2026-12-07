@@ -432,7 +432,8 @@ export function createMonitor({
       JOIN notifications n ON n.session_id = s.id AND n.kind = 'opening' WHERE (? = '' OR EXISTS (
         SELECT 1 FROM session_rooms r WHERE r.session_id = s.id AND r.room_id = ?
       )) AND (s.first_seen_at, s.id) < (?, ?) ORDER BY s.first_seen_at DESC, s.id DESC LIMIT ?`),
-    historyRooms: db.prepare('SELECT room_id AS roomId, anchor FROM session_rooms WHERE session_id = ? ORDER BY room_id'),
+    historyRooms: db.prepare(`SELECT r.room_id AS roomId, r.anchor, o.owner_id AS ownerId
+      FROM session_rooms r LEFT JOIN room_owners o USING (room_id) WHERE r.session_id = ? ORDER BY r.room_id`),
     historyRounds: db.prepare(`SELECT * FROM rounds WHERE session_id = ?
       ORDER BY COALESCE(started_at, first_seen_at), first_seen_at, battle_id`),
     historicalAvatar: db.prepare(`SELECT person.value ->> '$.avatarUrl' AS avatar_url
@@ -1048,6 +1049,20 @@ export function createMonitor({
     });
   }
 
+  function withHistoryEntry(person) {
+    const { id } = person;
+    const monitoredRoom = id && queries.roomsByOwner.all(id).find(room => configuredIds.has(room.room_id));
+    const roomId = monitoredRoom?.room_id ?? person.roomId;
+    if (!roomId) return person;
+    const { entryId, ownerId, identityUnverified } = getRoomEntry(roomId);
+    const currentRoom = configuredEntry(entryId);
+    if (identityUnverified || entryStates.get(roomId) === 'mismatch' ||
+      (id && ownerId && id !== ownerId) || (currentRoom && currentRoom !== roomId)) {
+      return { ...person, entryId: null };
+    }
+    return entryId === person.roomId ? person : { ...person, entryId };
+  }
+
   function listSessions({ roomId, limit, before } = {}) {
     const id = asId(roomId);
     const size = Math.max(1, Math.min(MAX_HISTORY_ROWS, Number.parseInt(limit, 10) || 100));
@@ -1058,8 +1073,8 @@ export function createMonitor({
       startedAt: asIso(session.started_at),
       firstSeenAt: asIso(session.first_seen_at),
       endedAt: asIso(session.ended_at),
-      rooms: queries.historyRooms.all(session.id).map((room) => ({ ...room })),
-      participants: JSON.parse(session.participants),
+      rooms: queries.historyRooms.all(session.id).map(room => withHistoryEntry({ ...room })),
+      participants: JSON.parse(session.participants).map(withHistoryEntry),
       rounds: queries.historyRounds.all(session.id).map((round) => ({
         battleId: round.battle_id,
         mode: round.mode,

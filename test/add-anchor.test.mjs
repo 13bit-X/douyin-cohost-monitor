@@ -83,7 +83,7 @@ test('网页添加主播后可筛选历史、暂停并在重启后保留', async
     monitor.ingest({ type: 'presence', roomId, anchor, active: true, channelId: '78213' });
     const { sessions } = await fetch(base + '/api/sessions?' + new URLSearchParams({ roomId }))
       .then(response => response.json());
-    assert.deepEqual(sessions[0].rooms, [{ roomId, anchor }]);
+    assert.deepEqual(sessions[0].rooms, [{ roomId, anchor, ownerId: '34567' }]);
     const update = await request('/api/rooms/' + encodeURIComponent(roomId) + '/monitoring', 'PUT', { enabled: false });
     assert.deepEqual(await update.json(), { enabled: false });
     assert.equal(monitor.isEnabled(roomId), false);

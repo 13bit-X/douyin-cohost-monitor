@@ -13,7 +13,19 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (action === 'exit') process.exit(7);
   if (action === 'invalid') { process.stdout.write('{bad protocol}\\n'); continue; }
   if (action === 'oversized') { process.stdout.write('a'.repeat(12 * 1024 * 1024 + 1)); continue; }
-  if (action === 'error') { send({ kind: 'result', id, error: 'remote diagnostic with an unsafe URL' }); continue; }
+  if (action === 'error') {
+    send({ kind: 'result', id, error: 'remote diagnostic with an unsafe URL', failure: 'unsafe URL', httpStatus: 'unsafe URL' });
+    continue;
+  }
+  if (action === 'proxy-error') {
+    send({ kind: 'result', id, error: 'request failed', failure: 'proxy_http', httpStatus: 502, retryAfterMs: 1000 });
+    continue;
+  }
+  if (action === 'rate-limit' || action === 'invalid-retry-after') {
+    const retryAfterMs = action === 'rate-limit' ? 0 : '1000';
+    send({ kind: 'result', id, error: 'request failed', failure: 'http_status', httpStatus: 429, retryAfterMs });
+    continue;
+  }
   if (action === 'large') { send({ kind: 'push', room: '10001', method: 'WebcastLinkMessage', payload: Buffer.alloc(7 * 1024 * 1024).toString('base64') }); }
   if (action === 'profile') {
     send({ kind: 'push', room: '10001', method: 'WebcastLinkMessage', payload: 'YWJj' });
@@ -49,7 +61,21 @@ test('纯数据采集器走标准输入和输出，保留大整数及 HTTP 时�
   });
   assert.deepEqual(pushes, [{ kind: 'push', room: '10001', method: 'WebcastLinkMessage', payload: 'YWJj' }]);
   assert.deepEqual(sockets, [{ kind: 'socket', room: '10001', connected: true }]);
-  await assert.rejects(worker.call('error'), /^Error: 纯数据采集请求失败$/);
+  await assert.rejects(worker.call('error'), { message: '纯数据采集请求失败', code: 'worker_error' });
+});
+
+test('采集器仅传递 429 的有效等待时间，保留零值', async t => {
+  const worker = await startFixture();
+  t.after(() => worker.close());
+  await assert.rejects(worker.call('rate-limit'), { code: 'http_status', httpStatus: 429, retryAfterMs: 0 });
+  await assert.rejects(worker.call('proxy-error'), error => {
+    assert.equal(error.message, '纯数据采集请求失败');
+    assert.equal(error.code, 'proxy_http');
+    assert.equal(error.httpStatus, 502);
+    assert.ok(!('retryAfterMs' in error));
+    return true;
+  });
+  await assert.rejects(worker.call('invalid-retry-after'), error => error.httpStatus === 429 && !('retryAfterMs' in error));
 });
 
 test('取消纯数据采集器时拒绝未完成请求并正常退出', async () => {

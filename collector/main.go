@@ -3,11 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,18 +39,21 @@ type command struct {
 }
 
 type event struct {
-	Kind       string          `json:"kind"`
-	Protocol   int             `json:"protocol,omitempty"`
-	ID         int             `json:"id,omitempty"`
-	Room       string          `json:"room,omitempty"`
-	Generation uint64          `json:"generation,omitempty"`
-	Method     string          `json:"method,omitempty"`
-	Payload    []byte          `json:"payload,omitempty"`
-	Connected  *bool           `json:"connected,omitempty"`
-	Data       json.RawMessage `json:"data,omitempty"`
-	Error      string          `json:"error,omitempty"`
-	Date       string          `json:"date,omitempty"`
-	Age        string          `json:"age,omitempty"`
+	Kind         string          `json:"kind"`
+	Protocol     int             `json:"protocol,omitempty"`
+	ID           int             `json:"id,omitempty"`
+	Room         string          `json:"room,omitempty"`
+	Generation   uint64          `json:"generation,omitempty"`
+	Method       string          `json:"method,omitempty"`
+	Payload      []byte          `json:"payload,omitempty"`
+	Connected    *bool           `json:"connected,omitempty"`
+	Data         json.RawMessage `json:"data,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	Failure      string          `json:"failure,omitempty"`
+	HTTPStatus   int             `json:"httpStatus,omitempty"`
+	RetryAfterMS *int64          `json:"retryAfterMs,omitempty"`
+	Date         string          `json:"date,omitempty"`
+	Age          string          `json:"age,omitempty"`
 }
 
 type room struct {
@@ -222,13 +230,24 @@ func (w *worker) query(current *session, r *room, cmd command) {
 	if err := w.withRoomRequest(ctx, r, func() error {
 		response, err := r.snapshot(ctx, cmd)
 		if err != nil {
+			answer.Failure, answer.HTTPStatus = snapshotTransportFailure(err)
 			return err
+		}
+		if failure := snapshotResponseFailure(response); failure != "" {
+			answer.Failure, answer.HTTPStatus = failure, response.StatusCode
+			if response.StatusCode == http.StatusTooManyRequests {
+				answer.RetryAfterMS = retryAfterMillis(response.HeaderGet("Retry-After"), time.Now())
+			}
+			return nil
 		}
 		answer.Data = json.RawMessage(response.Body)
 		answer.Date = response.HeaderGet("date")
 		answer.Age = response.HeaderGet("age")
 		return nil
-	}); err != nil {
+	}); err != nil && answer.Failure == "" {
+		answer.Failure = "request_queue"
+	}
+	if answer.Failure != "" {
 		answer.Error = "无法读取直播间数据"
 	}
 	w.mu.Lock()
@@ -290,9 +309,68 @@ func (w *worker) connect(ctx context.Context, current *session, r *room, cmd com
 	}
 }
 
-func validJSONResponse(response *douyin.Response) error {
-	if response.StatusCode != 200 || len(response.Body) > maxPacketSize || !json.Valid(response.Body) {
-		return fmt.Errorf("直播数据响应不可用")
+func retryAfterMillis(value string, now time.Time) *int64 {
+	const maxDelay = time.Duration(1<<63 - 1)
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
 	}
-	return douyin.CheckRisk(response)
+	if strings.Trim(value, "0123456789") == "" {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64(maxDelay/time.Second) {
+			return nil
+		}
+		milliseconds := int64(seconds * 1000)
+		return &milliseconds
+	}
+	next, err := http.ParseTime(value)
+	if err != nil || next.After(now.Add(maxDelay)) {
+		return nil
+	}
+	remaining := max(next.Sub(now), 0)
+	milliseconds := remaining.Milliseconds()
+	if remaining%time.Millisecond != 0 {
+		milliseconds++
+	}
+	return &milliseconds
+}
+
+func snapshotTransportFailure(err error) (string, int) {
+	var dns *net.DNSError
+	var timeout net.Error
+	var op *net.OpError
+	var certificate x509.CertificateInvalidError
+	var authority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	switch {
+	case errors.As(err, &dns):
+		return "dns", 0
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "request_timeout", 0
+	case errors.Is(err, context.Canceled):
+		return "request_canceled", 0
+	case errors.As(err, &certificate), errors.As(err, &authority), errors.As(err, &hostname):
+		return "tls", 0
+	case errors.As(err, &op) && op.Op == "dial":
+		return "connect", 0
+	}
+
+	// The HTTP client wraps transport errors in url.Error. Its proxy adapter
+	// reports a rejected CONNECT as text, so extract only the numeric status.
+	var request *url.Error
+	if errors.As(err, &request) {
+		err = request.Err
+	}
+	message := err.Error()
+	if status, ok := strings.CutPrefix(message, "Proxy responded with non 200 code: "); ok {
+		status, _, _ = strings.Cut(status, " ")
+		if code, err := strconv.Atoi(status); err == nil && code >= 100 && code <= 599 {
+			return "proxy_http", code
+		}
+		return "proxy_http", 0
+	}
+	if strings.HasPrefix(message, "tls:") || strings.HasPrefix(message, "remote error: tls:") {
+		return "tls", 0
+	}
+	return "transport", 0
 }
