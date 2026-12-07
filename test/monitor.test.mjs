@@ -142,6 +142,56 @@ test('开场计时关联名单确认和 ntfy 限流重试，独立于 PK 开始�
   assert.equal(records.at(-1).ongoing, null);
 });
 
+test('重启后跳过已结束的待发开场，保留历史及仍在进行的重试', async t => {
+  let now = ORIGIN;
+  t.mock.method(Date, 'now', () => now);
+  const dir = await mkdtemp(join(tmpdir(), 'douyin-ended-opening-'));
+  const requests = [];
+  const open = () => createMonitor({
+    databasePath: join(dir, 'monitor.sqlite'),
+    rooms: ['1001', '1002', '1003'],
+    getNotificationSettings: () => ({ enabled: true, serverUrl: 'https://ntfy.sh/', topic: 'synthetic_fixture' }),
+    fetchImpl: async (_url, { body }) => {
+      requests.push(JSON.parse(body).click);
+      return new Response(null, requests.length <= 2
+        ? { status: 429, headers: { 'Retry-After': '21600' } } : { status: 200 });
+    },
+    logger: {},
+  });
+  let monitor = open();
+  t.after(async () => {
+    await monitor.close();
+    for (const name of await readdir(dir)) await unlink(join(dir, name));
+    await rmdir(dir);
+  });
+  monitor.ingest(event('profile', { roomId: '1002', anchorId: '302' }));
+  monitor.ingest(event('presence', { active: true }));
+  monitor.ingest(event('presence', { active: true, roomId: '1002', channelId: '2002' }));
+  await monitor.flush();
+  assert.equal(requests.length, 2);
+
+  now += 1000;
+  monitor.ingest(event('presence', { active: false, at: now }));
+  monitor.ingest(event('presence', { active: true, roomId: '1003', channelId: '2003', at: now }));
+  monitor.ingest(event('presence', { active: false, roomId: '1003', channelId: '2003', at: now + 1 }));
+  await monitor.close();
+  monitor = open();
+  await monitor.flush();
+
+  const session = channelId => monitor.listSessions().find(item => item.channelId === channelId);
+  assert.equal(session('2001').endedAt, new Date(now).toISOString());
+  assert.equal(session('2001').notificationStatus, 'skipped');
+  assert.equal(session('2003').notificationStatus, 'skipped');
+  assert.equal(session('2002').notificationStatus, 'pending');
+  assert.equal(requests.length, 2);
+
+  now = ORIGIN + 21_600_000;
+  await monitor.flush();
+  assert.deepEqual(requests, ['https://live.douyin.com/1001', 'https://live.douyin.com/1002', 'https://live.douyin.com/1002']);
+  assert.equal(session('2002').notificationStatus, 'sent');
+  assert.equal(monitor.listSessions().length, 3);
+});
+
 test('九人连麦保存全部主播头像且在首条通知列出八位对方主播', async (t) => {
   const { monitor, messages } = setup(t);
   const avatarUrl = 'https://p3-webcast.douyinpic.com/img/fixture/avatar.png';
@@ -179,6 +229,7 @@ test('直接 PK 和进行中提醒为缺少昵称的主播使用带引号的标�
   const { monitor, messages } = setup(t);
   const participants = [{ roomId: '1001' }, { id: '2', roomId: '1002' }, { id: '3' }];
   monitor.ingest(event('battle', { anchor: '', battleId: '3001', participants }));
+  await monitor.flush();
   monitor.ingest(event('presence', {
     ongoing: true, active: true, channelId: '2002', at: ORIGIN + 10,
     participants: [{ id: '1', name: '合成主播甲' }, { id: '4', name: '合成主播丁' }],
@@ -565,8 +616,8 @@ test('断开一个观察房间保留其他房间的活跃状态，结束后可�
   assert.equal(monitor.listSessions().length, 1);
   monitor.ingest(event('presence', { active: true, at: ORIGIN + 30 }));
   await monitor.flush();
-  assert.equal(monitor.listSessions().length, 2);
-  assert.equal(messages.length, 2);
+  assert.deepEqual(monitor.listSessions().map(session => session.notificationStatus), ['sent', 'skipped']);
+  assert.equal(messages.length, 1);
 });
 
 test('只收到历史结算时保存比分且不补发开始提醒', async (t) => {

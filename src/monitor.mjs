@@ -414,11 +414,16 @@ export function createMonitor({
     openJoinBatch: db.prepare(`SELECT id, join_candidates FROM notifications
       WHERE session_id = ? AND join_deadline > ? AND status = 'pending' ORDER BY id DESC LIMIT 1`),
     updateJoinBatch: db.prepare('UPDATE notifications SET join_candidates = ? WHERE id = ?'),
+    skipEndedOpenings: db.prepare(`UPDATE notifications SET status = 'skipped'
+      WHERE status = 'pending' AND kind = 'opening' AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id = notifications.session_id AND s.ended_at IS NOT NULL
+      )`),
     ready: db.prepare(`SELECT n.id, n.session_id, n.payload, n.join_candidates, n.kind AS notification_kind,
       r.current_members, s.ended_at, s.kind, s.channel_id
       FROM notifications n JOIN sessions s ON s.id = n.session_id
       LEFT JOIN notification_rosters r ON r.session_id = s.id
       WHERE n.status = 'pending' AND n.available_at <= ?
+        AND (n.kind <> 'opening' OR s.ended_at IS NULL)
         AND (n.kind = 'opening' OR r.current_members IS NOT NULL OR s.ended_at IS NOT NULL)
       ORDER BY n.available_at, n.id LIMIT 1`),
     claim: db.prepare("UPDATE notifications SET status = 'sending', join_deadline = NULL WHERE id = ? AND status = 'pending'"),
@@ -1032,8 +1037,10 @@ export function createMonitor({
   }
 
   function flush() {
+    if (closed) return Promise.resolve();
+    queries.skipEndedOpenings.run();
     const settings = getNotificationSettings();
-    if (!settings.enabled || closed || !monitoringEnabled) return Promise.resolve();
+    if (!settings.enabled || !monitoringEnabled) return Promise.resolve();
     let next;
     while (publications.size < MAX_CONCURRENT_NOTIFICATIONS && (next = queries.ready.get(Date.now()))) {
       const { id } = next;
