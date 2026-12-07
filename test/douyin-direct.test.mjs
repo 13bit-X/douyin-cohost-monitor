@@ -54,7 +54,7 @@ function rosterWithBattle() {
 
 async function setup(t, { ids = [roomId], first = room(2), members = [['201', '10002']], cookies = cookie, roomEntry = null,
   onStart, logger = {}, measureLatency, clock, onTiming, earlyRosterProbe } = {}) {
-  t.mock.timers.enable({ apis: ['Date'], now: started });
+  t.mock.timers.enable({ apis: earlyRosterProbe ? ['Date', 'setTimeout'] : ['Date'], now: started });
   const events = [];
   const calls = [];
   const entryStates = [];
@@ -423,11 +423,15 @@ test('只从同房间名单提示提前查名单，核实本轮 PK 后才发布�
   state.setRoster(rosterWithBattle());
   state.handlers.onPush(linkSignal(13));
   state.handlers.onPush(linkSignal(13));
-  assert.equal(probes().length, 1);
+  await state.advance(999);
+  assert.equal(probes().length, 0);
   assert.ok(!state.events.some(({ type }) => type === 'battle'));
-  await setImmediate();
+  await state.advance(1);
+  assert.equal(probes().length, 1);
   const event = state.events.find(({ type }) => type === 'battle');
   assert.equal(event.latency.source, 'early-roster-hint');
+  assert.equal(event.latency.discovered.at, started + 1000);
+  assert.equal(event.latency.rosterStarted.at, started + 2000);
   assert.equal(event.battleId, '30001');
   assert.deepEqual(event.participants.map(({ id }) => id), [hostId, '201']);
   assert.equal(timings.at(-1).reason, 'early-roster-hint');
@@ -445,14 +449,14 @@ test('提前查询遇到普通连麦或无名单时等待原有确认，并限�
   state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
   await state.advance(1000);
   state.handlers.onPush(linkSignal(13));
-  await setImmediate();
+  await state.advance(1000);
   assert.equal(timings.at(-1).status, 'no-current-pk');
   state.setRoster(roster());
   state.handlers.onPush(linkSignal(13, '20002'));
   assert.equal(state.calls.filter(({ action }) => action === 'roster_probe').length, 1);
   await state.advance(10_000);
   state.handlers.onPush(linkSignal(13));
-  await setImmediate();
+  await state.advance(1000);
   assert.equal(timings.at(-1).status, 'inactive');
   assert.ok(!state.events.some(({ active }) => active));
   state.setRoster(roster(['201', '10002']));
@@ -470,6 +474,8 @@ test('原有 PK 名单查询优先于进行中的提前查询，忽略旧结果'
   const early = Promise.withResolvers();
   state.setRoster(early.promise);
   state.handlers.onPush(linkSignal(13));
+  await state.advance(1000);
+  assert.equal(state.calls.filter(({ action }) => action === 'roster_probe').length, 1);
   state.setRoster(roster(['202', '10003']));
   state.handlers.onPush(battle('30001'));
   await setImmediate();
@@ -480,6 +486,27 @@ test('原有 PK 名单查询优先于进行中的提前查询，忽略旧结果'
   await setImmediate();
   assert.equal(timings.at(-1).status, 'superseded');
   assert.equal(state.events.filter(({ type }) => type === 'battle').length, 1);
+});
+
+test('断线和原有 PK 推送会取消等待中的提前名单查询', async t => {
+  const state = await setup(t, { first: room(2, false), earlyRosterProbe: true });
+  const sentProbes = () => state.calls.filter(({ action }) => action === 'roster_probe').length;
+  await state.advance(1000);
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  state.handlers.onPush(linkSignal(13));
+  await state.advance(500);
+  state.handlers.onSocket({ room: roomId, connected: false, generation: 1 });
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  await state.advance(500);
+  assert.equal(sentProbes(), 0);
+
+  state.handlers.onPush(linkSignal(13));
+  await state.advance(500);
+  state.handlers.onPush(battle('30001'));
+  await state.advance(500);
+  assert.equal(sentProbes(), 0);
+  assert.equal(state.calls.filter(({ action }) => action === 'roster').length, 1);
+  assert.equal(state.events.find(({ type }) => type === 'battle').battleId, '30001');
 });
 
 test('确认下播不建立推送连接，一分钟复查发现开播才建立，暂停即取消', async t => {
