@@ -30,8 +30,10 @@ test('web Cookie settings are write-only, applied atomically and restored after 
   const cookieSettings = createCookieSettings(path, 'guest=fallback');
   let fail = false;
   let applied;
+  let queryBlockedUntil;
   const server = createHistoryServer({
     cookieSettings,
+    getQueryBlockedUntil: () => queryBlockedUntil,
     async replaceCookies(cookies, save) {
       if (fail) throw new Error('example rejected');
       save();
@@ -53,11 +55,14 @@ test('web Cookie settings are write-only, applied atomically and restored after 
     assert.equal(applied[0].value, 'updated');
     assert.equal(restored().cookies[0].value, 'updated');
     assert.deepEqual(await (await fetch(url)).json(), { configured: true });
+    queryBlockedUntil = Date.now() + 120_000;
+    assert.deepEqual(await (await put('guest=replacement')).json(), { configured: true, queryBlockedUntil });
+    assert.deepEqual(await (await fetch(url)).json(), { configured: true, queryBlockedUntil });
     fail = true;
     const rejected = await put('guest=example');
     assert.equal(rejected.status, 500);
     assert.doesNotMatch(await rejected.text(), /example/);
-    assert.equal(restored().cookies[0].value, 'updated');
+    assert.equal(restored().cookies[0].value, 'replacement');
     fail = false;
     assert.deepEqual(await (await put('')).json(), { configured: false });
     assert.deepEqual(applied, []);

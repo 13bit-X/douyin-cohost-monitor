@@ -601,6 +601,9 @@ export async function observeDouyinDirect({
     timer = setInterval(refresh, 1000);
     return {
       close, refresh,
+      getQueryBlockedUntil() {
+        return currentCookies.length && queriesBlockedUntil > Date.now() ? queriesBlockedUntil : undefined;
+      },
       resolveRoom(input) {
         const key = input.roomId ?? input.profileUrl;
         if (verifications.has(key)) return verifications.get(key);

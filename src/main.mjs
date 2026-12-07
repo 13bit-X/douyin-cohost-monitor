@@ -59,6 +59,7 @@ async function main() {
     resolveRoom: input => collector?.resolveRoom(input),
     cookieSettings, notificationSettings,
     replaceCookies: (cookies, save) => collector?.replaceCookies(cookies, save),
+    getQueryBlockedUntil: () => collector?.getQueryBlockedUntil(),
   });
   let listening = false;
   let closing;

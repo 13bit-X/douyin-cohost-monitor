@@ -151,7 +151,7 @@ async function saveRoom(request, response, { monitor, logger, onMonitoringChange
 
 export function createHistoryServer({
   monitor, logger = console, onMonitoringChanged, resolveRoom, cookieSettings, replaceCookies, notificationSettings,
-  signal,
+  signal, getQueryBlockedUntil,
 }) {
   const staticFiles = new Map(Array.from(assets, ([route, [filename, mime]]) => {
     const file = readFileSync(new URL(filename, import.meta.url));
@@ -203,6 +203,12 @@ export function createHistoryServer({
   }
   signal?.addEventListener('abort', closeEventStreams, { once: true });
 
+  function cookieStatus() {
+    const status = cookieSettings.status();
+    const queryBlockedUntil = status.configured ? getQueryBlockedUntil?.() : undefined;
+    return { ...status, queryBlockedUntil };
+  }
+
   async function updateCookie(request, response) {
     const body = await readJson(request, response, 32_800);
     if (!body) return;
@@ -234,7 +240,7 @@ export function createHistoryServer({
         return;
       }
       await update;
-      sendJson(response, request.method, 200, cookieSettings.status());
+      sendJson(response, request.method, 200, cookieStatus());
     } catch {
       sendJson(response, request.method, 500, { error: '无法保存或应用 Cookie，请检查格式后重试' });
     } finally {
@@ -278,7 +284,7 @@ export function createHistoryServer({
       }
       if (url.pathname === '/api/settings/douyin-cookie' && cookieSettings) {
         if (method === 'PUT') await updateCookie(request, response);
-        else if (method === 'GET' || method === 'HEAD') sendJson(response, method, 200, cookieSettings.status());
+        else if (method === 'GET' || method === 'HEAD') sendJson(response, method, 200, cookieStatus());
         else sendJson(response, method, 405, { error: '此地址不支持该请求方法' }, { Allow: 'GET, HEAD, PUT' });
         return;
       }

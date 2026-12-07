@@ -53,8 +53,11 @@ function rosterWithBattle() {
 }
 
 async function setup(t, { ids = [roomId], first = room(2), members = [['201', '10002']], cookies = cookie, roomEntry = null,
-  onStart, logger = {}, measureLatency, clock, onTiming, earlyRosterProbe } = {}) {
-  t.mock.timers.enable({ apis: earlyRosterProbe ? ['Date', 'setTimeout'] : ['Date'], now: started });
+  onStart, logger = {}, measureLatency, clock, onTiming, earlyRosterProbe, mockRefreshInterval = false } = {}) {
+  const apis = ['Date'];
+  if (earlyRosterProbe) apis.push('setTimeout');
+  if (mockRefreshInterval) apis.push('setInterval');
+  t.mock.timers.enable({ apis, now: started });
   const events = [];
   const calls = [];
   const entryStates = [];
@@ -564,6 +567,31 @@ test('Cookie 热切换失败时恢复旧采集会话', async t => {
   }), /write failure/);
   assert.deepEqual(state.calls.filter(call => call.action === 'configure').map(call => call.args.cookie),
     ['session=original', 'session=synthetic', 'session=original']);
+});
+
+test('切换 Cookie 保留抖音限流截止时间，到期自动复查', async t => {
+  const state = await setup(t, { first: room(4), mockRefreshInterval: true });
+  const profiles = () => state.calls.filter(call => call.action === 'profile').length;
+  const limited = Object.assign(new Error('模拟限流'), { httpStatus: 429, retryAfterMs: 10_000 });
+  state.setProfile(Promise.reject(limited));
+  t.mock.timers.tick(60_000);
+  await setImmediate();
+  const blockedUntil = started + 70_000;
+  assert.equal(profiles(), 2);
+  assert.equal(state.collector.getQueryBlockedUntil(), blockedUntil);
+  state.setProfile(room(2, false));
+  const next = [{ name: 'session', value: 'replacement' }];
+  await state.collector.replaceCookies(next, () => {});
+  assert.equal(state.calls.at(-1).args.cookie, 'session=replacement');
+  assert.equal(state.collector.getQueryBlockedUntil(), blockedUntil);
+  t.mock.timers.tick(9_999);
+  await setImmediate();
+  assert.equal(profiles(), 2);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(profiles(), 3);
+  assert.equal(state.collector.getQueryBlockedUntil(), undefined);
+  assert.equal(state.events.findLast(event => event.type === 'profile').broadcasting, true);
 });
 
 test('空 Cookie 时等待配置，保存后开始直连采集，清除后停止请求', async t => {

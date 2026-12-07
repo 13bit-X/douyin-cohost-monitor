@@ -387,7 +387,7 @@ export function createMonitor({
     profile: db.prepare('SELECT anchor, avatar_url FROM room_profiles WHERE room_id = ?'),
     attachRoom: db.prepare(`INSERT INTO session_rooms VALUES (?, ?, ?)
       ON CONFLICT(session_id, room_id) DO UPDATE SET anchor = excluded.anchor
-      WHERE excluded.anchor != ''`),
+      WHERE excluded.anchor != '' AND excluded.anchor IS NOT session_rooms.anchor`),
     session: db.prepare('SELECT * FROM sessions WHERE id = ?'),
     sessionActiveRooms: db.prepare(`SELECT r.room_id, o.owner_id FROM room_status r
       LEFT JOIN room_owners o USING (room_id) WHERE r.session_id = ? ORDER BY r.room_id`),
@@ -396,13 +396,16 @@ export function createMonitor({
       AND COALESCE(started_at, first_seen_at) <= ? ORDER BY ended_at, id LIMIT 1`),
     addSession: db.prepare(`INSERT INTO sessions(channel_id, kind, started_at, first_seen_at, ended_at)
       VALUES (?, ?, ?, ?, ?) RETURNING *`),
-    updateSession: db.prepare('UPDATE sessions SET participants = ?, started_at = ? WHERE id = ?'),
+    updateSession: db.prepare(`UPDATE sessions SET participants = :participants, started_at = :startedAt WHERE id = :id
+      AND (participants IS NOT :participants OR started_at IS NOT :startedAt)`),
     endSession: db.prepare(`UPDATE sessions SET ended_at = MAX(first_seen_at, ?) WHERE id = ?
       AND ended_at IS NULL AND NOT EXISTS (SELECT 1 FROM room_status WHERE session_id = ?)`),
     round: db.prepare('SELECT * FROM rounds WHERE channel_id = ? AND mode = ? AND battle_id = ?'),
     upsertRound: db.prepare(`INSERT INTO rounds VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(channel_id, mode, battle_id) DO UPDATE SET
-      started_at = excluded.started_at, settled_at = excluded.settled_at, scores = excluded.scores`),
+      started_at = excluded.started_at, settled_at = excluded.settled_at, scores = excluded.scores
+      WHERE rounds.started_at IS NOT excluded.started_at OR rounds.settled_at IS NOT excluded.settled_at
+        OR rounds.scores IS NOT excluded.scores`),
     notificationRoster: db.prepare('SELECT baseline_at, last_at, current_roster_at FROM notification_rosters WHERE session_id = ?'),
     saveNotificationRoster: db.prepare(`INSERT INTO notification_rosters(session_id, baseline_at, last_at)
       VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET last_at = excluded.last_at`),
@@ -721,9 +724,9 @@ export function createMonitor({
         if (uid) queries.removeCurrentNotificationMember.run({ sessionId: previous.session_id, at: event.at,
           rosterAt: asTime(event.rosterAt), uid });
       }
-      queries.endSession.run(event.at, previous.session_id, previous.session_id);
+      return queries.endSession.run(event.at, previous.session_id, previous.session_id).changes > 0;
     }
-    return true;
+    return false;
   }
 
   function recordRoom(session, event, previous, bind) {
@@ -733,9 +736,12 @@ export function createMonitor({
     if (event.startedAt != null && (event.type === 'presence' || session.kind !== '普通连麦')) {
       startedAt = Math.min(startedAt ?? event.startedAt, event.startedAt);
     }
-    queries.updateSession.run(JSON.stringify(participants), startedAt, session.id);
-    queries.attachRoom.run(session.id, event.roomId, anchor);
-    return bind && setRoom(event, previous, session.id);
+    const sessionChanged = queries.updateSession.run({
+      participants: JSON.stringify(participants), startedAt, id: session.id,
+    }).changes > 0;
+    const roomAttached = queries.attachRoom.run(session.id, event.roomId, anchor).changes > 0;
+    const sessionEnded = bind && setRoom(event, previous, session.id);
+    return { observed: bind, changed: sessionChanged || roomAttached || sessionEnded || (bind && anchor !== (previous?.anchor ?? '')) };
   }
 
   function addSession(event, kind, endedAt = null) {
@@ -824,7 +830,8 @@ export function createMonitor({
     if (event.at < (previous?.last_seen_at ?? -Infinity)) return;
     if (event.active === false) {
       if (!event.channelId || !previous?.channel_id || event.channelId === previous.channel_id) {
-        return setRoom(event, previous, null);
+        const sessionEnded = setRoom(event, previous, null);
+        return { observed: true, changed: sessionEnded || event.anchor !== (previous?.anchor ?? '') };
       }
       return;
     }
@@ -847,15 +854,15 @@ export function createMonitor({
     const fresh = event.at >= (previous?.last_seen_at ?? -Infinity);
     if (!session && (!fresh || settlement)) session = addSession(event, mode, event.at);
     session ??= addSession(event, mode);
-    const observed = recordRoom(session, event, previous,
+    const result = recordRoom(session, event, previous,
       fresh && !settlement && existing?.settled_at == null && session.ended_at == null);
     const startedAt = existing?.started_at ?? event.startedAt ?? (settlement || event.ongoing ? null : event.at);
     const settledAt = existing?.settled_at ?? (settlement ? event.at : null);
     const scores = mergeScores(JSON.parse(existing?.scores ?? '[]'), settlement ? event.scores : undefined);
-    queries.upsertRound.run(
+    const roundChanged = queries.upsertRound.run(
       session.id, event.channelId, event.battleId, mode, startedAt, settledAt, event.at, JSON.stringify(scores),
-    );
-    return { observed, playing: !settlement && settledAt == null };
+    ).changes > 0;
+    return { ...result, changed: result.changed || roundChanged, playing: !settlement && settledAt == null };
   }
 
   function updateLive(event, observed, playing) {
@@ -907,6 +914,20 @@ export function createMonitor({
     availability.set(event.roomId, { broadcasting, at: event.at });
   }
 
+  function updateProfile(event) {
+    if (!event.anchor && !event.anchorAvatarUrl) return false;
+    const previous = queries.profile.get(event.roomId);
+    const result = queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl ?? null, event.at);
+    return result.changes > 0 && (!previous ||
+      (event.anchor && event.anchor !== previous.anchor) ||
+      (event.anchorAvatarUrl && event.anchorAvatarUrl !== previous.avatar_url));
+  }
+
+  function liveBattleKey(channelId) {
+    const battle = liveBattles.get(channelId);
+    return battle && JSON.stringify([battle.id, battle.mode, battle.startedAt, battle.endsAt, battle.finished]);
+  }
+
   function ingest(input) {
     if (closed || !input || !['profile', 'presence', 'battle', 'settlement'].includes(input.type)) return;
     const event = {
@@ -933,14 +954,7 @@ export function createMonitor({
     event.entryId = entryId;
     if (event.type === 'profile') {
       const ownerChanged = event.anchorId && queries.setOwner.run(event.roomId, event.anchorId).changes > 0;
-      let profileChanged = false;
-      if (event.anchor || event.anchorAvatarUrl) {
-        const previous = queries.profile.get(event.roomId);
-        const result = queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl ?? null, event.at);
-        profileChanged = result.changes > 0 && (!previous ||
-          (event.anchor && event.anchor !== previous.anchor) ||
-          (event.anchorAvatarUrl && event.anchorAvatarUrl !== previous.avatar_url));
-      }
+      const profileChanged = updateProfile(event);
       const wasBroadcasting = availability.get(event.roomId)?.broadcasting;
       if (typeof event.broadcasting === 'boolean') setAvailability(event, event.broadcasting);
       if (ownerChanged || profileChanged || wasBroadcasting !== availability.get(event.roomId)?.broadcasting) {
@@ -949,13 +963,14 @@ export function createMonitor({
       return;
     }
     let result;
+    let profileChanged = false;
     db.exec('BEGIN IMMEDIATE');
     try {
       const previous = queries.roomStatus.get(event.roomId);
       event.anchor ||= previous?.anchor ?? '';
-      result = event.type === 'presence' ? { observed: ingestPresence(event, previous) } : ingestRound(event, previous);
+      result = event.type === 'presence' ? ingestPresence(event, previous) : ingestRound(event, previous);
       if (result?.observed && event.anchorAvatarUrl) {
-        queries.setProfile.run(event.roomId, event.anchor, event.anchorAvatarUrl, event.at);
+        profileChanged = updateProfile(event);
       }
       db.exec('COMMIT');
     } catch (error) {
@@ -971,8 +986,15 @@ export function createMonitor({
       }
       reportTiming(event.openingTiming, mark);
     }
+    const previousLive = JSON.stringify(liveRooms.get(event.roomId));
+    const previousBattle = liveBattleKey(event.channelId);
+    const wasBroadcasting = availability.get(event.roomId)?.broadcasting;
     updateLive(event, result?.observed, result?.playing);
-    dashboardChanged();
+    // Observation timestamps advance even when the page's live state and history stay the same.
+    if (result?.changed || profileChanged || previousLive !== JSON.stringify(liveRooms.get(event.roomId)) ||
+        previousBattle !== liveBattleKey(event.channelId) || wasBroadcasting !== availability.get(event.roomId)?.broadcasting) {
+      dashboardChanged();
+    }
   }
 
   async function publish(notification, { serverUrl, topic, token }) {

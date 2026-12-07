@@ -602,6 +602,45 @@ test('实时订阅收到已写入的主播状态与连麦记录，重连可读�
   assert.equal(await second.next(), null);
 });
 
+test('直播观察仅更新时间时不刷新网页，状态、名单和比分变化仍会刷新', t => {
+  const { monitor } = setup(t, { rooms: ['1001'] });
+  let updates = 0;
+  t.after(monitor.subscribeDashboard(() => { updates++; }));
+
+  monitor.ingest(event('profile', { broadcasting: true }));
+  monitor.ingest(event('presence', { active: false, at: ORIGIN + 1 }));
+  assert.equal(updates, 2);
+  for (let offset = 2; offset <= 11; offset++) {
+    monitor.ingest(event('presence', { active: false, at: ORIGIN + offset }));
+  }
+  assert.equal(updates, 2);
+  assert.equal(monitor.listRooms()[0].lastSeenAt, new Date(ORIGIN + 11).toISOString());
+
+  const participants = [{ id: '1', name: '合成对手' }];
+  monitor.ingest(event('presence', { active: true, participants, at: ORIGIN + 12 }));
+  monitor.ingest(event('presence', { active: true, participants, at: ORIGIN + 13 }));
+  assert.equal(updates, 3);
+  monitor.ingest(event('presence', {
+    active: true, participants: [...participants, { id: '2', name: '新加入的合成主播' }], at: ORIGIN + 14,
+  }));
+  assert.equal(updates, 4);
+
+  const round = { battleId: '3001', startedAt: ORIGIN + 15, endsAt: ORIGIN + 1000 };
+  monitor.ingest(event('battle', { ...round, at: ORIGIN + 15 }));
+  monitor.ingest(event('battle', { ...round, at: ORIGIN + 16 }));
+  assert.equal(updates, 5);
+  const settle = score => event('settlement', { ...round, at: ORIGIN + 17, scores: [{ id: '1', score }] });
+  monitor.ingest(settle(10));
+  monitor.ingest(settle(10));
+  monitor.ingest(settle(20));
+  assert.equal(updates, 7);
+  monitor.ingest(event('presence', { active: false, at: ORIGIN + 18 }));
+  monitor.ingest(event('presence', { active: false, at: ORIGIN + 19 }));
+  monitor.ingest(event('profile', { broadcasting: false, at: ORIGIN + 20 }));
+  assert.equal(updates, 9);
+  assert.equal(monitor.listRooms()[0].offline, true);
+});
+
 test('网页支持单房间和全局暂停，恢复时保留房间设置和原会话', async (t) => {
   const { monitor, messages } = setup(t, { rooms: ['1001', '1002'] });
   const server = createHistoryServer({ monitor });

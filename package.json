@@ -1,6 +1,6 @@
 {
   "name": "douyin-cohost-monitor",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,6 +10,6 @@
     "build:collector": "node scripts/build-collector.mjs",
     "start": "node --env-file-if-exists=.env src/main.mjs",
     "preview": "node src/main.mjs --dry-run",
-    "test": "node --test"
+    "test": "node --test \"test/*.test.mjs\""
   }
 }

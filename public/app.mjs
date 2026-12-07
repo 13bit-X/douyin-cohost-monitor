@@ -88,6 +88,8 @@ let monitoringPending = false;
 let historyRetentionDays;
 let cookieConfigured;
 let cookieRead;
+let cookieQueryBlockedUntil;
+let cookieStatusMessage;
 let refreshPending = false;
 let refreshTimer;
 let reconciliationTimer;
@@ -788,6 +790,10 @@ removeForm.addEventListener('submit', async event => {
 });
 
 function updateTimers() {
+  if (cookieDialog.open && cookieQueryBlockedUntil !== undefined && Date.now() >= cookieQueryBlockedUntil) {
+    cookieQueryBlockedUntil = undefined;
+    cookieStatus.textContent = cookieStatusMessage;
+  }
   if (!timerClock) return;
   const now = timerClock.sampledAt + (performance.now() - timerClock.receivedAt);
   if (now >= pkExpiresAt) {
@@ -890,9 +896,14 @@ async function getJson(path, signal) {
   return response.json();
 }
 
-function showCookieStatus(configured) {
+function showCookieStatus({ configured, queryBlockedUntil }, saved = false) {
   cookieConfigured = configured;
-  cookieStatus.textContent = configured ? '已配置 Cookie' : '等待配置 Cookie，直播采集已暂停';
+  cookieStatusMessage = configured
+    ? (saved ? '已保存 Cookie，采集会话已更新。' : '已配置 Cookie。')
+    : '等待配置 Cookie，直播采集已暂停';
+  cookieQueryBlockedUntil = configured && queryBlockedUntil > Date.now() ? queryBlockedUntil : undefined;
+  cookieStatus.textContent = cookieQueryBlockedUntil === undefined ? cookieStatusMessage :
+    `${cookieStatusMessage} 抖音查询限流至 ${timestamp.format(cookieQueryBlockedUntil)}，到期自动复查。`;
   cookieClear.disabled = !configured;
 }
 
@@ -915,8 +926,7 @@ async function saveCookie(cookie) {
       return;
     }
     cookieForm.reset();
-    showCookieStatus(result.configured);
-    if (result.configured) cookieStatus.textContent = '已保存 Cookie，采集会话已更新。';
+    showCookieStatus(result, true);
     void load();
   } catch {
     cookieError.textContent = '无法确认 Cookie 是否已保存，请重新打开设置查看状态。';
@@ -1081,6 +1091,7 @@ async function load({ automatic = false, cursors } = {}) {
 refreshButton.addEventListener('click', () => { void load(); });
 cookieButton.addEventListener('click', async () => {
   cookieConfigured = undefined;
+  cookieQueryBlockedUntil = undefined;
   cookieClear.disabled = true;
   cookieStatus.textContent = '正在读取设置…';
   cookieError.textContent = '';
@@ -1089,8 +1100,8 @@ cookieButton.addEventListener('click', async () => {
   cookieRead = request;
   try {
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
-    const { configured } = await getJson(cookiePath, signal);
-    if (!request.signal.aborted) showCookieStatus(configured);
+    const result = await getJson(cookiePath, signal);
+    if (!request.signal.aborted) showCookieStatus(result);
   } catch {
     if (!request.signal.aborted) cookieStatus.textContent = '暂时无法读取配置状态。';
   }

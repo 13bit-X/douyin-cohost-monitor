@@ -10,7 +10,7 @@
 
 引入构建、本地运行、代码检查或测试工具时，请记录具体命令及其运行条件。遵循项目已有的格式化和命名约定。监控测试使用模拟或脱敏数据。修改浏览器操作流程时，请记录 Edge 环境、验证步骤和实际结果。
 
-本地需要 Node.js 24，编译直连采集器需要 Go 1.26 或更新版本。用 `npm run build:collector` 编译采集器，再用 `npm test` 跑合成测试。使用便携式 Go 时可设置 `GO_EXECUTABLE`。用 `npm start` 本地运行。在 Windows PowerShell 中使用 `npm.cmd`。容器部署需要 Docker Engine 和 Compose v2，用 `docker compose up -d --build` 启动，配置详情见 `README.md`。
+本地需要 Node.js 24，编译直连采集器需要 Go 1.26 或更新版本。用 `npm run build:collector` 编译采集器，再用 `npm test` 跑 `test/*.test.mjs` 中的合成测试。使用便携式 Go 时可设置 `GO_EXECUTABLE`。用 `npm start` 本地运行。在 Windows PowerShell 中使用 `npm.cmd`。容器部署需要 Docker Engine 和 Compose v2，用 `docker compose up -d --build` 启动，配置详情见 `README.md`。
 
 用 `npm run preview` 启动本机预览。配置 Cookie 后采集公开直播间，通知使用模拟 ntfy。预览数据库位于 `data/preview/`。
 
