@@ -310,22 +310,21 @@ func (w *worker) connect(ctx context.Context, current *session, r *room, cmd com
 }
 
 func retryAfterMillis(value string, now time.Time) *int64 {
+	const maxDelay = time.Duration(1<<63 - 1)
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil
 	}
 	if strings.Trim(value, "0123456789") == "" {
-		const maxMilliseconds = (1<<63 - 1) / uint64(time.Millisecond)
 		seconds, err := strconv.ParseUint(value, 10, 64)
-		if err != nil || seconds > maxMilliseconds/1000 {
-			milliseconds := int64(maxMilliseconds)
-			return &milliseconds
+		if err != nil || seconds > uint64(maxDelay/time.Second) {
+			return nil
 		}
 		milliseconds := int64(seconds * 1000)
 		return &milliseconds
 	}
 	next, err := http.ParseTime(value)
-	if err != nil {
+	if err != nil || next.After(now.Add(maxDelay)) {
 		return nil
 	}
 	remaining := max(next.Sub(now), 0)
