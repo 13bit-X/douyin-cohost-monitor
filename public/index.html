@@ -42,7 +42,13 @@
         <p class="status" id="cookie-required" role="status" hidden>请在「Cookie 设置」中配置抖音 Cookie 以开始采集。</p>
         <p class="anchor-add-result" id="anchor-add-result" role="status"></p>
         <p class="status" id="status" role="status">正在加载主播和记录…</p>
-        <div id="anchor-list" class="anchor-list" aria-busy="true"></div>
+        <div id="anchor-list" aria-busy="true">
+          <div id="current-anchors" class="anchor-grid"></div>
+          <details id="offline-anchors" class="offline-anchors" hidden>
+            <summary id="offline-anchors-summary">未开播</summary>
+            <div id="offline-anchor-cards" class="anchor-grid"></div>
+          </details>
+        </div>
       </section>
       <section id="history" class="history" aria-labelledby="history-heading">
         <h2 id="history-heading">连麦历史</h2>

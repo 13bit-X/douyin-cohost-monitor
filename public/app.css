@@ -211,12 +211,25 @@ a.button { display: inline-flex; align-items: center; text-decoration: none; }
 .anchor-add-result { margin: .5rem 0 0; color: var(--accent); font-size: .875rem; }
 .anchor-add-result:empty, .anchor-form .monitoring-error:empty { margin: 0; }
 .anchor-form .monitoring-error:empty { position: absolute; }
-.anchor-list {
+.anchor-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
   gap: .85rem;
 }
-.anchor-list > .empty { grid-column: 1 / -1; }
+.anchor-grid > .empty { grid-column: 1 / -1; }
+.anchor-grid:not(:empty) + .offline-anchors { margin-top: .85rem; }
+.offline-anchors > summary {
+  padding: .65rem .85rem;
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+  background: var(--paper);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: .875rem;
+  font-weight: 600;
+}
+.offline-anchors > summary:hover { color: var(--ink); }
+.offline-anchors[open] > .anchor-grid { margin-top: .85rem; }
 .anchor-card {
   display: flex;
   flex-direction: column;

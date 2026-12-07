@@ -40,6 +40,10 @@ const removeSubmit = document.querySelector('#remove-anchor-submit');
 const removeError = document.querySelector('#remove-anchor-error');
 const status = document.querySelector('#status');
 const anchorList = document.querySelector('#anchor-list');
+const currentAnchors = document.querySelector('#current-anchors');
+const offlineAnchors = document.querySelector('#offline-anchors');
+const offlineSummary = document.querySelector('#offline-anchors-summary');
+const offlineCards = document.querySelector('#offline-anchor-cards');
 const sessionList = document.querySelector('#session-list');
 const total = document.querySelector('#total-sessions');
 const active = document.querySelector('#active-sessions');
@@ -507,6 +511,9 @@ function anchorCard(room, actionsOpen) {
   const entryBlocksStatus = entryProblem && (!retrying || !lastStatusKnown);
   const card = element('article', 'anchor-card');
   card.dataset.roomId = room.roomId;
+  const live = watching && !entryBlocksStatus && (room.live || room.active);
+  const offline = watching && !entryBlocksStatus && room.offline;
+  card.dataset.broadcast = live ? 'live' : offline ? 'offline' : 'unknown';
   const name = element('h2', 'anchor-name');
   const entryId = room.entryState === 'mismatch' || room.identityUnverified ? undefined : room.entryId ?? room.roomId;
   const identity = personName(roomLabel(room), room.avatarUrl, { roomId: entryId });
@@ -628,20 +635,31 @@ function renderAnchors(rooms) {
   renderedAnchors = key;
   const activeControl = document.activeElement;
   const focusedCard = activeControl?.closest('.anchor-card');
-  const currentCards = new Map([...anchorList.children].map(card => [card.dataset.roomId, card]));
+  const firstOfflineRoom = offlineCards.firstElementChild?.dataset.roomId;
+  const currentCards = new Map([...anchorList.querySelectorAll('.anchor-card')].map(card => [card.dataset.roomId, card]));
   const cards = rooms.map(({ lastSeenAt, ...room }) => {
     const current = currentCards.get(room.roomId);
     const key = JSON.stringify([monitoringEnabled, cookieRequired.hidden, room,
       monitoringRequests.has(room.roomId), monitoringErrors.has(room.roomId)]);
     return updateCard(current, key, () => anchorCard(room, current?.querySelector('.anchor-actions')?.open));
   });
-  renderCards(anchorList, cards.length ? cards : [element('p', 'empty', '暂无监控主播。')]);
-  if (focusedCard && document.activeElement !== activeControl) {
+  const { live = [], offline = [], unknown = [] } = Object.groupBy(cards, card => card.dataset.broadcast);
+  renderCards(currentAnchors, cards.length ? [...live, ...unknown] : [element('p', 'empty', '暂无监控主播。')]);
+  renderCards(offlineCards, offline);
+  offlineAnchors.hidden = !offline.length;
+  offlineSummary.textContent = '未开播（' + offline.length + '）';
+  if (activeControl === offlineSummary && offlineAnchors.hidden) {
+    (findAnchorControl(firstOfflineRoom, 'more') ?? addAnchorButton).focus({ preventScroll: true });
+  }
+  if (focusedCard && (document.activeElement !== activeControl || !activeControl.getClientRects().length)) {
     const roomId = focusedCard.dataset.roomId;
     const replacement = cards.find(card => card.dataset.roomId === roomId);
+    if (replacement?.dataset.broadcast === 'offline' && !offlineAnchors.open) {
+      offlineSummary.focus({ preventScroll: true });
+      return;
+    }
     if (activeControl.dataset.anchorControl) {
-      const control = findAnchorControl(roomId, activeControl.dataset.anchorControl);
-      (control?.getClientRects().length ? control : findAnchorControl(roomId, 'more'))?.focus({ preventScroll: true });
+      focusAnchorControl(roomId, activeControl.dataset.anchorControl);
     } else if (activeControl.matches('a.person-text')) {
       const selector = activeControl.closest('.anchor-name') ? '.anchor-name a' : '.anchor-peers a';
       const link = replacement && [...replacement.querySelectorAll(selector)].find(link => link.href === activeControl.href);
@@ -653,6 +671,16 @@ function renderAnchors(rooms) {
 function findAnchorControl(roomId, action) {
   return [...anchorList.querySelectorAll('[data-anchor-control]')].find(control =>
     control.dataset.roomId === roomId && control.dataset.anchorControl === action);
+}
+
+function focusAnchorControl(roomId, action) {
+  const control = findAnchorControl(roomId, action);
+  if (!offlineAnchors.open && control && offlineCards.contains(control)) {
+    offlineSummary.focus({ preventScroll: true });
+    return;
+  }
+  const target = control?.getClientRects().length ? control : findAnchorControl(roomId, 'more');
+  (target ?? addAnchorButton).focus({ preventScroll: true });
 }
 
 function renderMonitoringSwitch() {
@@ -730,7 +758,7 @@ function openRemoveDialog(roomId) {
 
 removeCancel.addEventListener('click', () => removeDialog.close());
 removeDialog.addEventListener('close', () => {
-  findAnchorControl(removeForm.dataset.roomId, 'more')?.focus({ preventScroll: true });
+  focusAnchorControl(removeForm.dataset.roomId, 'more');
 });
 removeDialog.addEventListener('cancel', event => {
   if (removeSubmit.disabled) event.preventDefault();
@@ -851,7 +879,7 @@ function visibleCard(list, ids, key) {
 function restoreReadingPosition(position) {
   if (!position) return;
   const card = [...position.list.children].find(card => card.dataset[position.key] === position.id);
-  if (!card) return;
+  if (!card?.getClientRects().length) return;
   const offset = card.getBoundingClientRect().top - position.top;
   if (Math.abs(offset) >= 1) window.scrollBy({ top: offset, behavior: 'instant' });
 }
@@ -982,8 +1010,10 @@ async function load({ automatic = false, cursors } = {}) {
     if (currentRequest !== request) return;
     const { rooms, removedHistoryRooms, sampledAt, receivedAt, monitoringEnabled: masterEnabled } = roomData;
     if (automatic) {
+      const roomIds = rooms.map(room => room.roomId);
       readingPosition = visibleCard(sessionList, sessionData.sessions.map(session => session.id), 'sessionId')
-        ?? visibleCard(anchorList, rooms.map(room => room.roomId), 'roomId');
+        ?? visibleCard(currentAnchors, roomIds, 'roomId')
+        ?? (offlineAnchors.open ? visibleCard(offlineCards, roomIds, 'roomId') : undefined);
     }
     historyRetentionDays = roomData.historyRetentionDays;
     monitoringEnabled = masterEnabled !== false;
@@ -997,7 +1027,7 @@ async function load({ automatic = false, cursors } = {}) {
       ? Math.min(earliest, room.timer.target + 3001) : earliest, Infinity);
     updateTimers();
     if (roomFilter.value !== filters.roomId) {
-      restoreReadingPosition(readingPosition?.list === anchorList ? readingPosition : undefined);
+      if (readingPosition && anchorList.contains(readingPosition.list)) restoreReadingPosition(readingPosition);
       void load({ automatic });
       return;
     }
@@ -1102,8 +1132,7 @@ anchorCancel.addEventListener('click', () => anchorDialog.close());
 anchorDialog.addEventListener('close', () => {
   if (!editingAnchor) return;
   const { roomId, entryState } = editingAnchor;
-  const shortcut = entryState === 'mismatch' ? findAnchorControl(roomId, 'entry') : null;
-  (shortcut?.getClientRects().length ? shortcut : findAnchorControl(roomId, 'more'))?.focus({ preventScroll: true });
+  focusAnchorControl(roomId, entryState === 'mismatch' ? 'entry' : 'more');
 });
 anchorDialog.addEventListener('cancel', event => {
   if (anchorSubmit.disabled) event.preventDefault();
