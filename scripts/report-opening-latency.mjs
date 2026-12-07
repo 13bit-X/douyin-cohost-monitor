@@ -3,43 +3,51 @@ import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const prefix = 'douyin-latency ';
-const paths = new Set(process.argv.slice(2).map(path => resolve(path)));
-if (paths.size === 0) {
-  console.error('用法：node scripts/report-opening-latency.mjs <日志文件> [更多日志文件]');
+const args = process.argv.slice(2);
+const reference = args[0] === '--reference' ? args.splice(0, 2)[1] : undefined;
+const paths = new Set(args.map(path => resolve(path)));
+if (!paths.size || args.some(arg => arg.startsWith('--'))) {
+  console.error('用法：node scripts/report-opening-latency.mjs [--reference 基线日志] <日志文件> [更多日志文件]');
   process.exit(1);
 }
 
-const openings = new Map();
-const rosterResults = {};
-const runs = new Set();
-let malformedLines = 0;
-for (const path of paths) {
-  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
-  for await (const line of lines) {
-    if (!line.startsWith(prefix)) continue;
-    let record;
-    try {
-      record = JSON.parse(line.slice(prefix.length));
-    } catch {
-      malformedLines++;
-      continue;
+async function readLogs(logPaths) {
+  const openings = new Map();
+  const rosterResults = {};
+  const earlyRosterResults = {};
+  const runs = new Set();
+  let malformedLines = 0;
+  for (const path of logPaths) {
+    const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!line.startsWith(prefix)) continue;
+      let record;
+      try {
+        record = JSON.parse(line.slice(prefix.length));
+      } catch {
+        malformedLines++;
+        continue;
+      }
+      runs.add(record.runId);
+      if (record.stage === 'roster-result') {
+        const key = record.status ?? 'unknown';
+        rosterResults[key] = (rosterResults[key] ?? 0) + 1;
+        if (record.reason === 'early-roster-hint') earlyRosterResults[key] = (earlyRosterResults[key] ?? 0) + 1;
+      }
+      if (record.notificationId == null) continue;
+      const key = `${record.runId}/${record.notificationId}`;
+      const opening = openings.get(key) ?? {};
+      openings.set(key, opening);
+      if (record.stage === 'opening-committed') opening.commit = record;
+      if (record.stage === 'ntfy-request') {
+        opening.request ??= record;
+        opening.latestRequest = record;
+      }
+      if (record.stage === 'ntfy-result') opening.result = record;
     }
-    runs.add(record.runId);
-    if (record.stage === 'roster-result') {
-      const key = record.status ?? 'unknown';
-      rosterResults[key] = (rosterResults[key] ?? 0) + 1;
-    }
-    if (record.notificationId == null) continue;
-    const key = `${record.runId}/${record.notificationId}`;
-    const opening = openings.get(key) ?? {};
-    openings.set(key, opening);
-    if (record.stage === 'opening-committed') opening.commit = record;
-    if (record.stage === 'ntfy-request') {
-      opening.request ??= record;
-      opening.latestRequest = record;
-    }
-    if (record.stage === 'ntfy-result') opening.result = record;
   }
+  return { samples: [...openings.values()].filter(({ commit }) => commit).map(toSample),
+    runs: runs.size, malformedLines, rosterResults, earlyRosterResults };
 }
 
 function elapsed(start, end) {
@@ -55,7 +63,7 @@ function summarize(values) {
   return { n: sorted.length, p50Ms: Math.round((lower + upper) / 2), p90Ms: Math.round(sorted[Math.ceil(sorted.length * 0.9) - 1]) };
 }
 
-const samples = [...openings.values()].filter(({ commit }) => commit).map(({ commit, request, latestRequest, result }) => {
+function toSample({ commit, request, latestRequest, result }) {
   const { latency, mark } = commit;
   const offset = latency?.clock?.offsetMs ?? commit.clockOffsetMs;
   const uncertainty = latency?.clock?.uncertaintyMs ?? commit.clockUncertaintyMs;
@@ -75,6 +83,8 @@ const samples = [...openings.values()].filter(({ commit }) => commit).map(({ com
   });
   return {
     kind: commit.kind, source: latency?.source ?? 'unknown', cohort, status: result?.status ?? commit.status,
+    roomId: commit.roomId, committedAt: mark.at,
+    sessionKey: `${commit.channelId}/${commit.startedAt}`,
     startToAck: commitToAck != null && usableStart ? startToCommit + commitToAck : null,
     startToCommit: usableStart ? startToCommit : null,
     startToDiscovery: startToDiscovery >= 0 ? startToDiscovery : null,
@@ -87,7 +97,7 @@ const samples = [...openings.values()].filter(({ commit }) => commit).map(({ com
     transport: result?.transport,
     earlierSignals,
   };
-});
+}
 
 function report(group) {
   const statuses = {};
@@ -102,6 +112,7 @@ function groupBy(key, group) {
     .map(value => [value, report(group.filter(row => row[key] === value))]));
 }
 
+const { samples, ...logStats } = await readLogs(paths);
 const natural = samples.filter(row => row.cohort === 'natural-opening');
 const acknowledgedWithTransport = natural.filter(row => row.status === 'sent' && row.transport);
 const connections = Object.fromEntries(['new', 'reused', 'unknown'].map(label => {
@@ -120,6 +131,36 @@ const earlierSignals = Object.fromEntries(['roster-hint', 'invite', 'unknown'].m
   });
   return [kind, { earliestLead: summarize(earliestLeads), leadAfterConfidentStart: summarize(afterStartLeads) }];
 }));
-console.log(JSON.stringify({ runs: runs.size, malformedLines, rosterResults,
+function validOpenings(rows) {
+  const valid = rows.filter(row => row.cohort === 'natural-opening' && Number.isFinite(row.startToAck))
+    .sort((a, b) => a.committedAt - b.committedAt);
+  const unique = new Map();
+  for (const row of valid) if (!unique.has(row.sessionKey)) unique.set(row.sessionKey, row);
+  return { first: [...unique.values()].slice(0, 30), duplicates: valid.length - unique.size };
+}
+
+function countByRoom(rows) {
+  const counts = {};
+  for (const row of rows) counts[row.roomId] = (counts[row.roomId] ?? 0) + 1;
+  return counts;
+}
+
+let comparison;
+if (reference) {
+  const baseline = validOpenings((await readLogs([resolve(reference)])).samples);
+  const baselineRooms = new Set(baseline.first.map(row => row.roomId));
+  const candidate = validOpenings(natural.filter(row => baselineRooms.has(row.roomId)));
+  const before = summarize(baseline.first.map(row => row.startToAck));
+  const after = summarize(candidate.first.map(row => row.startToAck));
+  const target = before.n === 30 ? { p50Ms: before.p50Ms * 4 / 5, p90Ms: before.p90Ms } : undefined;
+  comparison = {
+    baseline: before, candidate: after, target,
+    meetsLatencyTarget: target && after.n === 30 ? after.p50Ms <= target.p50Ms && after.p90Ms <= target.p90Ms : null,
+    baselineRooms: countByRoom(baseline.first), candidateRooms: countByRoom(candidate.first),
+    baselineDuplicates: baseline.duplicates, candidateDuplicates: candidate.duplicates,
+    candidateEarlyRosterOpenings: candidate.first.filter(row => row.source === 'early-roster-hint').length,
+  };
+}
+console.log(JSON.stringify({ ...logStats,
   naturalOpening: report(natural), naturalByKind: groupBy('kind', natural), naturalBySource: groupBy('source', natural),
-  cohorts: groupBy('cohort', samples), diagnostics: { connections, earlierSignals } }, null, 2));
+  cohorts: groupBy('cohort', samples), diagnostics: { connections, earlierSignals }, comparison }, null, 2));

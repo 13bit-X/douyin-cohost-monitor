@@ -25,6 +25,7 @@ var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,24}$`)
 
 const invalidRequest = "采集请求无效"
 const protocolVersion = 1
+const rosterProbeTimeout = 450 * time.Millisecond
 
 type command struct {
 	ID         int    `json:"id"`
@@ -64,6 +65,9 @@ type room struct {
 	msToken      string
 	refreshAfter time.Time
 	started      bool
+	// The worker mutex protects priority and cancellation state.
+	authoritativeQueries int
+	probeCancel          context.CancelFunc
 }
 
 type session struct {
@@ -128,7 +132,7 @@ func (w *worker) handle(cmd command) {
 		w.result(cmd.ID, invalidRequest)
 		return
 	}
-	if cmd.Action == "roster" && (!idPattern.MatchString(cmd.LiveID) || !idPattern.MatchString(cmd.ChannelID) ||
+	if (cmd.Action == "roster" || cmd.Action == "roster_probe") && (!idPattern.MatchString(cmd.LiveID) || !idPattern.MatchString(cmd.ChannelID) ||
 		cmd.AnchorID != "" && !idPattern.MatchString(cmd.AnchorID)) {
 		w.result(cmd.ID, invalidRequest)
 		return
@@ -149,13 +153,17 @@ func (w *worker) handle(cmd command) {
 		return
 	}
 	probe := cmd.Action == "verify"
-	if cmd.Action != "start" && cmd.Action != "profile" && cmd.Action != "roster" && !probe {
+	if cmd.Action != "start" && cmd.Action != "profile" && cmd.Action != "roster" && cmd.Action != "roster_probe" && !probe {
 		_ = w.output.Encode(event{Kind: "result", ID: cmd.ID, Error: invalidRequest})
 		return
 	}
 	var r *room
 	if !probe {
 		r = current.rooms[cmd.Room]
+	}
+	if cmd.Action == "roster_probe" {
+		w.startRosterProbe(current, r, cmd)
+		return
 	}
 	if r == nil {
 		client, err := douyin.NewClient(current.cookie, douyin.Options{Transport: current.transport})
@@ -177,7 +185,18 @@ func (w *worker) handle(cmd command) {
 		_ = w.output.Encode(event{Kind: "result", ID: cmd.ID})
 		return
 	}
-	w.jobs.Go(func() { w.query(current, r, cmd) })
+	if r.probeCancel != nil {
+		r.probeCancel()
+	}
+	r.authoritativeQueries++
+	w.jobs.Go(func() {
+		defer func() {
+			w.mu.Lock()
+			r.authoritativeQueries--
+			w.mu.Unlock()
+		}()
+		w.query(current, r, cmd)
+	})
 }
 
 func validRoomName(name string) bool {
@@ -220,6 +239,46 @@ func take(ctx context.Context, slot chan struct{}) error {
 	}
 }
 
+func takeIfIdle(slot chan struct{}) bool {
+	select {
+	case slot <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Called under the worker mutex. Never queue a speculative request behind an existing operation.
+func (w *worker) startRosterProbe(current *session, r *room, cmd command) {
+	skipped := event{Kind: "result", ID: cmd.ID, Failure: "request_canceled", Error: "已跳过候选名单查询"}
+	if r == nil || !r.started || r.authoritativeQueries > 0 || r.probeCancel != nil ||
+		len(w.requests) >= cap(w.requests)/2 || !takeIfIdle(r.operation) {
+		_ = w.output.Encode(skipped)
+		return
+	}
+	// Session refresh belongs to a normal request. Read under the room operation lock.
+	if !time.Now().Add(rosterProbeTimeout).Before(r.refreshAfter) || !takeIfIdle(w.requests) {
+		<-r.operation
+		_ = w.output.Encode(skipped)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, rosterProbeTimeout)
+	r.probeCancel = cancel
+	w.jobs.Go(func() {
+		answer := readSnapshot(ctx, r, cmd)
+		cancel()
+		<-w.requests
+		<-r.operation
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		r.probeCancel = nil
+		if w.current != current || current.rooms[cmd.Room] != r {
+			answer = skipped
+		}
+		_ = w.output.Encode(answer)
+	})
+}
+
 func (w *worker) query(current *session, r *room, cmd command) {
 	if cmd.Action == "verify" {
 		defer r.cancel()
@@ -228,26 +287,10 @@ func (w *worker) query(current *session, r *room, cmd command) {
 	defer cancel()
 	answer := event{Kind: "result", ID: cmd.ID}
 	if err := w.withRoomRequest(ctx, r, func() error {
-		response, err := r.snapshot(ctx, cmd)
-		if err != nil {
-			answer.Failure, answer.HTTPStatus = snapshotTransportFailure(err)
-			return err
-		}
-		if failure := snapshotResponseFailure(response); failure != "" {
-			answer.Failure, answer.HTTPStatus = failure, response.StatusCode
-			if response.StatusCode == http.StatusTooManyRequests {
-				answer.RetryAfterMS = retryAfterMillis(response.HeaderGet("Retry-After"), time.Now())
-			}
-			return nil
-		}
-		answer.Data = json.RawMessage(response.Body)
-		answer.Date = response.HeaderGet("date")
-		answer.Age = response.HeaderGet("age")
+		answer = readSnapshot(ctx, r, cmd)
 		return nil
-	}); err != nil && answer.Failure == "" {
+	}); err != nil {
 		answer.Failure = "request_queue"
-	}
-	if answer.Failure != "" {
 		answer.Error = "无法读取直播间数据"
 	}
 	w.mu.Lock()
@@ -256,6 +299,27 @@ func (w *worker) query(current *session, r *room, cmd command) {
 		answer = event{Kind: "result", ID: cmd.ID, Error: "采集会话已切换"}
 	}
 	_ = w.output.Encode(answer)
+}
+
+func readSnapshot(ctx context.Context, r *room, cmd command) event {
+	answer := event{Kind: "result", ID: cmd.ID, Error: "无法读取直播间数据"}
+	response, err := r.snapshot(ctx, cmd)
+	if err != nil {
+		answer.Failure, answer.HTTPStatus = snapshotTransportFailure(err)
+		return answer
+	}
+	if failure := snapshotResponseFailure(response); failure != "" {
+		answer.Failure, answer.HTTPStatus = failure, response.StatusCode
+		if response.StatusCode == http.StatusTooManyRequests {
+			answer.RetryAfterMS = retryAfterMillis(response.HeaderGet("Retry-After"), time.Now())
+		}
+		return answer
+	}
+	answer.Error = ""
+	answer.Data = json.RawMessage(response.Body)
+	answer.Date = response.HeaderGet("date")
+	answer.Age = response.HeaderGet("age")
+	return answer
 }
 
 func (w *worker) withRoomRequest(ctx context.Context, r *room, fn func() error) error {

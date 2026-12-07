@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	fhttp "github.com/bogdanfinn/fhttp"
 	"github.com/yunsur/douyin-mcp/douyin"
 )
 
@@ -116,6 +117,20 @@ func (s statusTransport) Get(context.Context, string, douyin.Headers, string) (*
 	return &s.response, nil
 }
 
+func TestRosterProbeDoesNotAlterRoomSession(t *testing.T) {
+	transport := statusTransport{response: douyin.Response{StatusCode: http.StatusOK, Body: []byte(`{}`),
+		Cookies: []*fhttp.Cookie{{Name: "fixture", Value: "candidate"}}}}
+	client, err := douyin.NewClient("fixture=original", douyin.Options{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := room{client: client, msToken: "fixture-token"}
+	_, err = r.snapshot(t.Context(), command{Action: "roster_probe", Room: "10001", LiveID: "11", ChannelID: "22"})
+	if err != nil || r.msToken != "fixture-token" || !r.refreshAfter.IsZero() || client.Cookie.Get("fixture") != "original" {
+		t.Fatalf("speculative request altered the room session: %v", err)
+	}
+}
+
 func TestWorkerValidatesSnapshotResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -165,6 +180,67 @@ func TestWorkerValidatesSnapshotResponse(t *testing.T) {
 				t.Fatalf("unexpected retryAfterMs: %s", output.String())
 			}
 		})
+	}
+}
+
+type rosterPriorityTransport struct {
+	*douyin.HTTPClient
+	probeStarted chan struct{}
+}
+
+func (s rosterPriorityTransport) Get(ctx context.Context, address string, _ douyin.Headers, _ string) (*douyin.Response, error) {
+	if strings.HasPrefix(address, liveBase+"/webcast/linkmic/list/") {
+		close(s.probeStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &douyin.Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}, nil
+}
+
+func TestWorkerRosterProbeYieldsToAuthoritativeQuery(t *testing.T) {
+	transport := rosterPriorityTransport{probeStarted: make(chan struct{})}
+	client, err := douyin.NewClient("fixture=value", douyin.Options{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r := &room{ctx: ctx, client: client, operation: make(chan struct{}, 1), started: true,
+		refreshAfter: time.Now().Add(time.Minute)}
+	current := &session{rooms: map[string]*room{"10001": r}}
+	var output bytes.Buffer
+	w := worker{output: json.NewEncoder(&output), current: current, requests: make(chan struct{}, 4)}
+	probe := command{ID: 1, Action: "roster_probe", Room: "10001", LiveID: "11", ChannelID: "22", AnchorID: "33"}
+	// A busy room skips speculative work immediately instead of queueing it.
+	r.operation <- struct{}{}
+	w.handle(probe)
+	<-r.operation
+	warmUntil := r.refreshAfter
+	r.refreshAfter = time.Time{}
+	probe.ID = 2
+	w.handle(probe)
+	r.refreshAfter = warmUntil
+	probe.ID = 3
+	w.handle(probe)
+	select {
+	case <-transport.probeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("roster probe did not start")
+	}
+	w.handle(command{ID: 4, Action: "profile", Room: "10001"})
+	w.jobs.Wait()
+	results := make(map[int]event)
+	decoder := json.NewDecoder(&output)
+	for range 4 {
+		var result event
+		if err := decoder.Decode(&result); err != nil {
+			t.Fatal(err)
+		}
+		results[result.ID] = result
+	}
+	if results[1].Failure != "request_canceled" || results[2].Failure != "request_canceled" ||
+		results[3].Failure != "request_canceled" || results[4].Error != "" || string(results[4].Data) != `{}` {
+		t.Fatalf("unexpected requests: %+v", results)
 	}
 }
 

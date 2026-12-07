@@ -47,7 +47,10 @@ func (r *room) refreshSession(ctx context.Context) {
 }
 
 func (r *room) snapshot(ctx context.Context, cmd command) (*douyin.Response, error) {
-	r.refreshSession(ctx)
+	isRosterProbe := cmd.Action == "roster_probe"
+	if !isRosterProbe {
+		r.refreshSession(ctx)
+	}
 	prof := douyin.GetProfile()
 	p := douyin.NewParams()
 	for _, pair := range [][2]string{
@@ -61,7 +64,7 @@ func (r *room) snapshot(ctx context.Context, cmd command) (*douyin.Response, err
 		p.Add(pair[0], pair[1])
 	}
 	path := "/webcast/room/web/enter/"
-	if cmd.Action == "roster" {
+	if cmd.Action == "roster" || isRosterProbe {
 		path = "/webcast/linkmic/list/"
 		for _, pair := range [][2]string{
 			{"room_id", cmd.LiveID}, {"channel_id", cmd.ChannelID}, {"offset", "0"}, {"count", "50"},
@@ -80,9 +83,11 @@ func (r *room) snapshot(ctx context.Context, cmd command) (*douyin.Response, err
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range response.Cookies {
-		if c.Value != "" {
-			r.client.Cookie.Set(c.Name, c.Value)
+	if !isRosterProbe {
+		for _, c := range response.Cookies {
+			if c.Value != "" {
+				r.client.Cookie.Set(c.Name, c.Value)
+			}
 		}
 	}
 	return response, nil

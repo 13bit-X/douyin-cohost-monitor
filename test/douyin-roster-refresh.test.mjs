@@ -69,7 +69,7 @@ test('合并突发名单信号，并保留在请求期间到达的新信号', ()
 
 test('可信的完整名单推送会延后兜底查询，下一轮 PK 仍会查名单', () => {
   const policy = createRosterRefreshPolicy();
-  policy.confirmMembershipPush('1', 5000);
+  policy.confirmMembership('1', 5000);
   assert.equal(policy.take('1', 12_999, true), undefined);
   const version = policy.hint('1', 'new PK round', 7000);
   assert.equal(policy.take('1', 7000, true).version, version);

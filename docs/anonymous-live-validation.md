@@ -169,3 +169,13 @@ node scripts/report-opening-latency.mjs data/opening-baseline.log
 报表还统计发现前 14 秒内同一房间和频道的早期连麦信号。名单提示、邀请和未识别的信号分别报告。`leadAfterConfidentStart` 只计校时误差范围之外、且出现在连麦开始后的信号。早期信号用于判断更早查询名单是否有价值，开场通知继续等待完整名单核验。
 
 2026-12-07 在 Windows 上从 `db2cf13` 的本机采样冻结首批 30 场有效自然开场。端到端 P50 为 3617 毫秒，P90 为 4756 毫秒。冻结日志使用 `node scripts/report-opening-latency.mjs data/local-service/opening-baseline-db2cf13-first-30.log` 复算。
+
+### 提前查询名单的对照
+
+用候选代码构建匹配的采集器。在本机开发实例设置 `DOUYIN_LATENCY_LOG=1` 和 `DOUYIN_EARLY_ROSTER_PROBE=1` 后重启，启用受限的提前名单查询。只有同一房间和频道的名单提示可以触发提前查询。开场仍要求 HTTP 返回当前 PK 和完整的跨房主播名单。正式查询可以取消提前查询，断线、有效名单推送和采集配置变更仍走原有处理路径。
+
+使用以下命令对照。冻结基线所涵盖的房间定义对照范围，候选日志按开场顺序取前 30 场有效记录，同时显示房间样本构成和提前查询结果。时延门槛达标后仍需核对名单、漏报、重复通知和查询量。
+
+```powershell
+node scripts/report-opening-latency.mjs --reference data/local-service/opening-baseline-db2cf13-first-30.log <候选日志文件>
+```

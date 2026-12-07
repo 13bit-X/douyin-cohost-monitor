@@ -35,8 +35,25 @@ function battle(id, finish = false, scoreId = '202', score = 83) {
     payload: Buffer.concat(fields).toString('base64') };
 }
 
+const linkSignal = (field, channel = channelId, source = liveRoomId) => ({
+  room: roomId,
+  method: 'WebcastLinkMessage',
+  payload: Buffer.concat([
+    bytes(1, integer(3, source)), integer(3, channel), bytes(field, integer(1, 123)),
+  ]).toString('base64'),
+});
+
+function rosterWithBattle() {
+  const payload = roster(['201', '10002', started + 500]);
+  payload.data.user[0].content.linkmic_content.join_channel_time = started + 200;
+  payload.data.battle_stats = { battle_settings: {
+    battle_id: '30001', channel_id: channelId, start_time_ms: started + 700, duration: 300, finished: 0,
+  } };
+  return payload;
+}
+
 async function setup(t, { ids = [roomId], first = room(2), members = [['201', '10002']], cookies = cookie, roomEntry = null,
-  onStart, logger = {}, measureLatency, clock, onTiming } = {}) {
+  onStart, logger = {}, measureLatency, clock, onTiming, earlyRosterProbe } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: started });
   const events = [];
   const calls = [];
@@ -48,7 +65,7 @@ async function setup(t, { ids = [roomId], first = room(2), members = [['201', '1
   let entry = roomEntry;
   const collector = await observeDouyinDirect({
     roomIds: ids, isEnabled: () => enabled, ingest: event => events.push(event), logger, cookies,
-    measureLatency, clock, onTiming,
+    measureLatency, clock, onTiming, earlyRosterProbe,
     getRoomEntry: () => entry, onEntryState: (id, state) => entryStates.push({ id, state }),
     startWorker: async input => {
       handlers = input;
@@ -56,7 +73,8 @@ async function setup(t, { ids = [roomId], first = room(2), members = [['201', '1
         async call(action, args, options) {
           calls.push({ action, args });
           if (action === 'start') await onStart?.(args);
-          const data = action === 'profile' ? await nextProfile : action === 'roster' ? await nextRoster : {};
+          const data = action === 'profile' ? await nextProfile :
+            action === 'roster' || action === 'roster_probe' ? await nextRoster : {};
           return options?.withMetadata ? { data } : data;
         },
         async close() {},
@@ -368,20 +386,13 @@ test('校时后名单缺少连麦开始时间时保留未知分类', async t => 
 
 test('开场诊断只关联同直播间同频道的早期信号，且沿用已有采集请求', async t => {
   const state = await setup(t, { first: room(2, false), measureLatency: true });
-  const signal = (field, channel = channelId, source = liveRoomId) => ({
-    room: roomId,
-    method: 'WebcastLinkMessage',
-    payload: Buffer.concat([
-      bytes(1, integer(3, source)), integer(3, channel), bytes(field, integer(1, 123)),
-    ]).toString('base64'),
-  });
   await state.advance(1000);
-  state.handlers.onPush(signal(13, '20002'));
-  state.handlers.onPush(signal(13, channelId, '10002'));
-  state.handlers.onPush(signal(5));
+  state.handlers.onPush(linkSignal(13, '20002'));
+  state.handlers.onPush(linkSignal(13, channelId, '10002'));
+  state.handlers.onPush(linkSignal(5));
   await state.advance(500);
-  state.handlers.onPush(signal(5));
-  state.handlers.onPush(signal(13));
+  state.handlers.onPush(linkSignal(5));
+  state.handlers.onPush(linkSignal(13));
   assert.equal(state.calls.filter(({ action }) => action === 'roster').length, 0);
   assert.equal(state.events.some(({ type }) => type === 'battle'), false);
   await state.advance(500);
@@ -394,6 +405,81 @@ test('开场诊断只关联同直播间同频道的早期信号，且沿用已�
   ]);
   assert.ok(latency.earlierLinkSignals.every(({ mark }) => mark.mono < latency.discovered.mono));
   assert.equal(state.calls.filter(({ action }) => action === 'roster').length, 1);
+});
+
+test('只从同房间名单提示提前查名单，核实本轮 PK 后才发布且不会重复', async t => {
+  const timings = [];
+  const state = await setup(t, { first: room(2, false), earlyRosterProbe: true, measureLatency: true,
+    onTiming: record => timings.push(record) });
+  const probes = () => state.calls.filter(({ action }) => action === 'roster_probe');
+  await state.advance(1000);
+  state.handlers.onPush(linkSignal(13));
+  assert.equal(probes().length, 0);
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  state.handlers.onPush(linkSignal(5));
+  state.handlers.onPush(linkSignal(99));
+  state.handlers.onPush(linkSignal(13, channelId, '10002'));
+  assert.equal(probes().length, 0);
+  state.setRoster(rosterWithBattle());
+  state.handlers.onPush(linkSignal(13));
+  state.handlers.onPush(linkSignal(13));
+  assert.equal(probes().length, 1);
+  assert.ok(!state.events.some(({ type }) => type === 'battle'));
+  await setImmediate();
+  const event = state.events.find(({ type }) => type === 'battle');
+  assert.equal(event.latency.source, 'early-roster-hint');
+  assert.equal(event.battleId, '30001');
+  assert.deepEqual(event.participants.map(({ id }) => id), [hostId, '201']);
+  assert.equal(timings.at(-1).reason, 'early-roster-hint');
+  assert.equal(timings.at(-1).status, 'active');
+  state.handlers.onPush(battle('30001'));
+  await setImmediate();
+  assert.equal(state.events.filter(({ type }) => type === 'battle').length, 1);
+  assert.equal(state.calls.filter(({ action }) => action === 'roster').length, 0);
+});
+
+test('提前查询遇到普通连麦或无名单时等待原有确认，并限制重复查询', async t => {
+  const timings = [];
+  const state = await setup(t, { first: room(2, false), earlyRosterProbe: true, measureLatency: true,
+    onTiming: record => timings.push(record) });
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  await state.advance(1000);
+  state.handlers.onPush(linkSignal(13));
+  await setImmediate();
+  assert.equal(timings.at(-1).status, 'no-current-pk');
+  state.setRoster(roster());
+  state.handlers.onPush(linkSignal(13, '20002'));
+  assert.equal(state.calls.filter(({ action }) => action === 'roster_probe').length, 1);
+  await state.advance(10_000);
+  state.handlers.onPush(linkSignal(13));
+  await setImmediate();
+  assert.equal(timings.at(-1).status, 'inactive');
+  assert.ok(!state.events.some(({ active }) => active));
+  state.setRoster(roster(['201', '10002']));
+  state.handlers.onPush(battle('30001'));
+  await setImmediate();
+  assert.equal(state.events.find(({ type }) => type === 'battle').latency.source, 'pk-push');
+});
+
+test('原有 PK 名单查询优先于进行中的提前查询，忽略旧结果', async t => {
+  const timings = [];
+  const state = await setup(t, { first: room(2, false), earlyRosterProbe: true, measureLatency: true,
+    onTiming: record => timings.push(record) });
+  state.handlers.onSocket({ room: roomId, connected: true, generation: 1 });
+  await state.advance(1000);
+  const early = Promise.withResolvers();
+  state.setRoster(early.promise);
+  state.handlers.onPush(linkSignal(13));
+  state.setRoster(roster(['202', '10003']));
+  state.handlers.onPush(battle('30001'));
+  await setImmediate();
+  const event = state.events.find(({ type }) => type === 'battle');
+  assert.equal(event.latency.source, 'pk-push');
+  assert.deepEqual(event.participants.map(({ id }) => id), [hostId, '202']);
+  early.resolve(rosterWithBattle());
+  await setImmediate();
+  assert.equal(timings.at(-1).status, 'superseded');
+  assert.equal(state.events.filter(({ type }) => type === 'battle').length, 1);
 });
 
 test('确认下播不建立推送连接，一分钟复查发现开播才建立，暂停即取消', async t => {

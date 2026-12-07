@@ -16,6 +16,8 @@
 
 采集开场延迟基线时，在使用现有 Cookie 和 ntfy 配置的开发实例中设置 `DOUYIN_LATENCY_LOG=1`，将 `npm start` 的标准输出保存在数据目录。用 `node scripts/report-opening-latency.mjs <日志文件>` 汇总，支持传入同一版本的多份日志。预览模式不生成真实基线记录。详细口径见 `docs/anonymous-live-validation.md`。
 
+验证提前查询名单时，先构建候选版采集器，再以 `DOUYIN_EARLY_ROSTER_PROBE=1` 启动开发实例。报表可用 `--reference <基线日志>` 过滤到基线房间并比较首批有效样本。
+
 `.github/workflows/docker-publish.yml` 在推送 `main` 或 `v主版本.次版本.修订号` Git 标签时用 `docker build` 构建 Linux AMD64 镜像，通过容器内 `/healthz` 检查后用 `docker push` 发布到 Docker Hub。`main` 发布 `latest`，Git 版本标签发布对应的数字版本。仓库变量和密钥见 `README.md`。
 
 本地服务和 Compose 可通过 .env 中的 DOYIN_COOKIE 配置默认抖音 Cookie。监控页的「Cookie 设置」可实时切换采集会话，设置保存在监控数据目录的 douyin-cookie.json，优先于环境变量。有 Cookie 时直连，缺少 Cookie 时等待配置，历史网页继续可用。预览使用独立数据目录，测试使用合成 Cookie。

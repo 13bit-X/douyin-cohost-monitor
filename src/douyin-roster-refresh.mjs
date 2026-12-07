@@ -18,7 +18,7 @@ export function createRosterRefreshPolicy() {
   }
 
   return {
-    confirmMembershipPush(channel, now) {
+    confirmMembership(channel, now) {
       entry(channel).confirmedAt = now;
     },
     hint(channel, reason, now, latency) {

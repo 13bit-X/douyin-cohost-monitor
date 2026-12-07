@@ -123,6 +123,7 @@ async function main() {
       clock: monitor.douyinClock,
       measureLatency,
       onTiming,
+      earlyRosterProbe: !dryRun && process.env.DOUYIN_EARLY_ROSTER_PROBE === '1',
       workerPath: settings.workerPath,
       cookies: cookieSettings.cookies,
       signal: shutdown.signal,

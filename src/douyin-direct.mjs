@@ -15,12 +15,14 @@ const MAX_PROFILE_STARTS_PER_SECOND = 2;
 const ROUND_TIMEOUT = 14_000;
 const LINK_SIGNAL_MAX_AGE = 14_000;
 const LINK_SIGNAL_MAX_CHANNELS = 16;
+const EARLY_ROSTER_COOLDOWN = 10_000;
+const EARLY_ROSTER_START_INTERVAL = 1000;
 const NETWORK_FAILURES = new Set(['dns', 'connect', 'tls', 'proxy_http', 'transport', 'request_timeout']);
 
 export async function observeDouyinDirect({
   roomIds, isEnabled = () => true, ingest, clock, cookies = [], workerPath,
   signal, onFatal, logger = console, startWorker = startDouyinWorker, fetchImpl,
-  getRoomEntry = () => null, onEntryState = () => {}, measureLatency = false, onTiming,
+  getRoomEntry = () => null, onEntryState = () => {}, measureLatency = false, onTiming, earlyRosterProbe = false,
 }) {
   signal?.throwIfAborted();
   const rooms = new Map();
@@ -36,6 +38,8 @@ export async function observeDouyinDirect({
   let profileWindowStarted = 0;
   let profilesStartedInWindow = 0;
   let queriesBlockedUntil = 0;
+  let earlyRosterInFlight = false;
+  let lastEarlyRosterAt = -Infinity;
 
   const entryFor = id => getRoomEntry(id)?.entryId ?? id;
 
@@ -51,9 +55,7 @@ export async function observeDouyinDirect({
       ...(earlierLinkSignals.length && { earlierLinkSignals }) };
   }
 
-  function rememberLinkSignal(state, message, mark) {
-    const cue = describeUnconfirmedLinkMessage(message);
-    if (!cue || cue.sourceRoomId !== state.details.liveRoomId) return;
+  function rememberLinkSignal(state, cue, mark) {
     state.linkSignals ??= new Map();
     let signals = state.linkSignals.get(cue.channelId);
     if (!signals) {
@@ -118,12 +120,23 @@ export async function observeDouyinDirect({
     if (state.rounds.size > 40) state.rounds.delete(state.rounds.values().next().value);
   }
 
+  function reportRosterTiming(state, channelId, reason, status, rosterStarted, rosterFinished) {
+    if (!rosterStarted || !onTiming) return;
+    try {
+      onTiming({ stage: 'roster-result', roomId: state.id, channelId, reason, status, rosterStarted,
+        rosterFinished: rosterFinished ?? timingMark() });
+    } catch {
+      report(state, '记录连麦名单计时失败');
+    }
+  }
+
   async function readRoster(state, channelId) {
     if (!watching(state) || !state.details?.ownerId || state.details.offline) return;
     const at = Date.now();
     if (at < queriesBlockedUntil) return;
     const ticket = state.policy.take(channelId, at, state.observer.activeChannel() === channelId);
     if (!ticket) return;
+    if (state.earlyRosterAttempt) state.earlyRosterAttempt = undefined;
     const { liveRoomId, ownerId } = state.details;
     const revision = state.membershipRevision;
     let snapshot;
@@ -169,14 +182,56 @@ export async function observeDouyinDirect({
       reportQuery(state, 'roster', started, error?.code ?? 'roster_error', error?.httpStatus);
     } finally {
       state.policy.finish(ticket, Boolean(snapshot), Date.now());
-      if (rosterStarted && onTiming) {
-        try {
-          onTiming({ stage: 'roster-result', roomId: state.id, channelId, reason: ticket.reason,
-            status: rosterStatus, rosterStarted, rosterFinished: rosterFinished ?? timingMark() });
-        } catch {
-          report(state, '记录连麦名单计时失败');
-        }
-      }
+      reportRosterTiming(state, channelId, ticket.reason, rosterStatus, rosterStarted, rosterFinished);
+    }
+  }
+
+  async function readEarlyRoster(state, channelId, at, received) {
+    if (!state.connected || !state.details.ownerId || state.probing || state.observer.activeChannel() ||
+      state.pendingRounds.size || earlyRosterInFlight || at < queriesBlockedUntil ||
+      at - lastEarlyRosterAt < EARLY_ROSTER_START_INTERVAL ||
+      at - (state.lastEarlyRosterAt ?? -Infinity) < EARLY_ROSTER_COOLDOWN) return;
+    const { liveRoomId, ownerId } = state.details;
+    const generation = state.socketGeneration;
+    const revision = state.membershipRevision;
+    const attempt = {};
+    state.earlyRosterAttempt = attempt;
+    state.lastEarlyRosterAt = lastEarlyRosterAt = at;
+    earlyRosterInFlight = true;
+    const rosterStarted = timingMark();
+    const rosterDiscovery = discovery(state, 'early-roster-hint', received, channelId);
+    let rosterFinished;
+    let status = 'error';
+    try {
+      const result = await worker.call('roster_probe', {
+        room: state.id, entryId: state.entryId, liveId: liveRoomId, channelId, anchorId: ownerId,
+      }, { withMetadata: true });
+      rosterFinished = timingMark();
+      status = 'superseded';
+      if (!watching(state) || state.earlyRosterAttempt !== attempt || !state.connected || state.probing ||
+        state.socketGeneration !== generation || state.membershipRevision !== revision || state.pendingRounds.size ||
+        state.details?.liveRoomId !== liveRoomId || state.details.ownerId !== ownerId ||
+        state.details.broadcasting !== true || state.observer.activeChannel()) return;
+      applyClock(result, at);
+      const sampledAt = Date.now();
+      const upstreamAt = clock?.now() ?? sampledAt;
+      const snapshot = readHostRoster(result.data, state.details, { channelId, liveRoomId }, upstreamAt);
+      status = snapshot ? (snapshot.active ? 'no-current-pk' : 'inactive') : 'invalid';
+      if (!snapshot?.battle || upstreamAt - snapshot.battle.startedAt > LINK_SIGNAL_MAX_AGE) return;
+      const latency = rosterDiscovery && { ...rosterDiscovery, rosterStarted, rosterFinished };
+      if (!state.observer.presence(snapshot, sampledAt, undefined, latency)) return;
+      state.membershipRevision++;
+      state.policy.confirmMembership(channelId, sampledAt);
+      rememberRound(state, snapshot.battle);
+      status = 'active';
+    } catch (error) {
+      if (watching(state) && applyRateLimit(error, Date.now()) !== undefined) status = 'rate-limited';
+      else if (error?.code === 'request_canceled') status = 'superseded';
+      else if (error?.code === 'request_timeout') status = 'timeout';
+    } finally {
+      if (state.earlyRosterAttempt === attempt) state.earlyRosterAttempt = undefined;
+      earlyRosterInFlight = false;
+      reportRosterTiming(state, channelId, 'early-roster-hint', status, rosterStarted, rosterFinished);
     }
   }
 
@@ -199,15 +254,20 @@ export async function observeDouyinDirect({
         if (!ordinary.active && ordinary.sourceRoomId === state.details.liveRoomId) state.linkSignals?.delete(ordinary.channelId);
         if (state.observer.processLink(ordinary, at, discovery(state, 'link-push', received, ordinary.channelId))) {
           state.membershipRevision++;
-          if (ordinary.active) state.policy.confirmMembershipPush(ordinary.channelId, at);
+          if (ordinary.active) state.policy.confirmMembership(ordinary.channelId, at);
         }
       } else if (/^(?:Webcast)?LinkMessage$/.test(method)) {
-        if (received) rememberLinkSignal(state, message, received);
+        const cue = received || earlyRosterProbe ? describeUnconfirmedLinkMessage(message) : null;
+        const fromSameRoom = cue?.sourceRoomId === state.details.liveRoomId;
+        if (received && fromSameRoom) rememberLinkSignal(state, cue, received);
         if (at - (state.lastMembershipHint ?? 0) >= 4000) {
           state.lastMembershipHint = at;
           const channel = state.observer.activeChannel();
           if (channel) hintRoster(state, channel, 'membership update', discovery(state, 'membership-hint', received, channel));
           else requestProfile(state, at);
+        }
+        if (earlyRosterProbe && fromSameRoom && cue.kind === 'roster-hint') {
+          void readEarlyRoster(state, cue.channelId, at, received);
         }
       }
       const round = decodeBattle(message);
@@ -245,7 +305,10 @@ export async function observeDouyinDirect({
       logger.info?.('直播间 %s 已建立纯数据推送连接', room);
       checkAfterNetworkRecovery(Date.now());
     }
-    if (!connected) state.linkSignals?.clear();
+    if (!connected) {
+      state.linkSignals?.clear();
+      state.earlyRosterAttempt = undefined;
+    }
     state.connected = connected;
   }
 
@@ -272,6 +335,7 @@ export async function observeDouyinDirect({
     state.startRequested = false;
     state.lastStart = undefined;
     state.linkSignals?.clear();
+    state.earlyRosterAttempt = undefined;
     return worker.call('stop', { room: state.id }).catch(() => {});
   }
 
@@ -327,6 +391,7 @@ export async function observeDouyinDirect({
     const now = Date.now();
     if (!watching(state) || state.probing || now < profileDueAt(state) || !takeProfileSlot(now)) return;
     state.pendingProfileAt = undefined;
+    if (state.earlyRosterAttempt) state.earlyRosterAttempt = undefined;
     const revision = state.membershipRevision;
     state.lastProfile = now;
     state.probing = true;
